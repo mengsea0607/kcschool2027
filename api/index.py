@@ -173,10 +173,21 @@ def read_json(environ):
     return json.loads(environ["wsgi.input"].read(n) or b"{}") if n > 0 else {}
 
 
+def request_path(environ, query):
+    """vercel.json rewrites /api/<x> to /api/index?__path=<x>, because after a rewrite
+    the function may only see /api/index. Use the original path when it is known."""
+    sub = query.pop("__path", None)
+    if sub is not None:
+        path = "/api/" + sub.strip("/")
+    else:
+        path = environ.get("PATH_INFO") or "/"
+    return path.rstrip("/") or "/"
+
+
 def app(environ, start_response):
     method = environ.get("REQUEST_METHOD", "GET").upper()
-    path = (environ.get("PATH_INFO") or "/").rstrip("/") or "/"
     query = dict(parse_qsl(environ.get("QUERY_STRING", "")))
+    path = request_path(environ, query)
     try:
         if path == "/api/status":
             return reply(start_response, 200, status())
@@ -212,6 +223,8 @@ def app(environ, start_response):
                 return reply(start_response, 200, {"ok": True, "sent": True})
             return reply(start_response, 200, r.body, r.ctype,
                          [("Content-Disposition", f'attachment; filename="{r.filename}"')])
+        if r.status == 404:
+            return reply(start_response, 404, {**r.body, "path": path})
         return reply(start_response, r.status, r.body)
     except Exception as e:  # noqa: BLE001
         log.error("%s %s failed\n%s", method, path, traceback.format_exc())
