@@ -25,10 +25,25 @@ PERIODS = {"am": (1, 2, 3, 4), "pm": (5, 6, 7, 8)}
 SESSION_OF_PERIOD = {p: s for s, ps in PERIODS.items() for p in ps}
 WEEKDAYS = {1: "ចន្ទ", 2: "អង្គារ", 3: "ពុធ", 4: "ព្រហស្បតិ៍", 5: "សុក្រ", 6: "សៅរ៍"}
 
-DEFAULT_EXAMS = [
-    ("ប្រចាំខែ ១", 100), ("ប្រចាំខែ ២", 100), ("ឆមាសទី១", 100),
-    ("ប្រចាំខែ ៣", 100), ("ប្រចាំខែ ៤", 100), ("ឆមាសទី២", 100),
-]
+PERIOD_TIME = {1: "7:00-8:00", 2: "8:00-9:00", 3: "9:00-10:00", 4: "10:00-11:00",
+               5: "13:00-14:00", 6: "14:00-15:00", 7: "15:00-16:00", 8: "16:00-17:00"}
+MONTHS = ["", "មករា", "កុម្ភៈ", "មីនា", "មេសា", "ឧសភា", "មិថុនា", "កក្កដា", "សីហា", "កញ្ញា",
+          "តុលា", "វិច្ឆិកា", "ធ្នូ"]
+# score periods: 12 monthly exams + 2 semesters, in this order
+EXAMS = [(f"ខែ{m}", 100, i) for i, m in enumerate(MONTHS[1:], 1)] + [
+    ("ឆមាសទី១", 100, 13), ("ឆមាសទី២", 100, 14)]
+DATA_VERSION = "2"
+
+
+def session_of(period):
+    return SESSION_OF_PERIOD.get(period)
+
+
+def periods_time(periods):
+    """[1, 2] -> '7:00-9:00'"""
+    ps = sorted(periods)
+    return PERIOD_TIME[ps[0]].split("-")[0] + "-" + PERIOD_TIME[ps[-1]].split("-")[1]
+
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS teachers(
@@ -48,13 +63,17 @@ CREATE TABLE IF NOT EXISTS schedule(
 CREATE TABLE IF NOT EXISTS students(
   id SERIAL PRIMARY KEY, class_name TEXT NOT NULL, no INTEGER, name TEXT NOT NULL,
   sex TEXT, code TEXT, dob TEXT, UNIQUE(class_name, name));
-CREATE TABLE IF NOT EXISTS student_att(
-  date TEXT NOT NULL, session TEXT NOT NULL, class_name TEXT NOT NULL,
-  student_id INTEGER NOT NULL, status TEXT NOT NULL, marked_by BIGINT, updated_at TEXT,
-  PRIMARY KEY(date, session, student_id));
-CREATE TABLE IF NOT EXISTS att_sessions(
-  date TEXT NOT NULL, session TEXT NOT NULL, class_name TEXT NOT NULL,
-  taken_by BIGINT, taken_at TEXT, PRIMARY KEY(date, session, class_name));
+CREATE TABLE IF NOT EXISTS lesson_att(
+  date TEXT NOT NULL, period INTEGER NOT NULL, class_name TEXT NOT NULL,
+  student_id INTEGER NOT NULL, status TEXT NOT NULL, subject TEXT, teacher_id INTEGER,
+  marked_by BIGINT, updated_at TEXT, PRIMARY KEY(date, period, student_id));
+CREATE INDEX IF NOT EXISTS lesson_att_class ON lesson_att(class_name, date);
+CREATE INDEX IF NOT EXISTS lesson_att_student ON lesson_att(student_id, date);
+CREATE TABLE IF NOT EXISTS lessons_taken(
+  date TEXT NOT NULL, period INTEGER NOT NULL, class_name TEXT NOT NULL,
+  subject TEXT, teacher_id INTEGER, taken_by BIGINT, taken_at TEXT,
+  PRIMARY KEY(date, period, class_name));
+CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS teacher_att(
   date TEXT NOT NULL, session TEXT NOT NULL, teacher_id INTEGER NOT NULL,
   status TEXT NOT NULL, marked_by BIGINT, updated_at TEXT,
@@ -68,6 +87,7 @@ CREATE TABLE IF NOT EXISTS scores(
   student_id INTEGER NOT NULL, subject TEXT NOT NULL, exam_id INTEGER NOT NULL,
   score DOUBLE PRECISION NOT NULL, entered_by BIGINT, updated_at TEXT,
   PRIMARY KEY(student_id, subject, exam_id));
+ALTER TABLE exams ADD COLUMN IF NOT EXISTS ord INTEGER DEFAULT 100;
 """
 
 
@@ -146,8 +166,26 @@ class DB:
             for stmt in SCHEMA.split(";"):
                 if stmt.strip():
                     c.execute(stmt)
-            if not c.execute("SELECT 1 FROM exams").fetchone():
-                c.executemany("INSERT INTO exams(name,max_score) VALUES(?,?)", DEFAULT_EXAMS)
+            row = c.execute("SELECT value FROM meta WHERE key='version'").fetchone()
+            if not row or row["value"] != DATA_VERSION:
+                self._migrate(c)
+                c.execute("INSERT INTO meta VALUES('version',?) ON CONFLICT(key) DO UPDATE "
+                          "SET value=excluded.value", (DATA_VERSION,))
+
+    @staticmethod
+    def _migrate(c):
+        """Bring an existing database up to DATA_VERSION (safe to run more than once)."""
+        for name, mx, ord_ in EXAMS:
+            c.execute("INSERT INTO exams(name,max_score,ord) VALUES(?,?,?) ON CONFLICT(name) "
+                      "DO UPDATE SET ord=excluded.ord", (name, mx, ord_))
+        names = [e[0] for e in EXAMS]
+        c.execute("DELETE FROM exams WHERE name NOT IN (%s) AND NOT EXISTS "
+                  "(SELECT 1 FROM scores WHERE exam_id=exams.id)" % ",".join("?" * len(names)), names)
+        # subject names follow the code (S/HE/I got names in version 2)
+        for table in ("assignments", "schedule"):
+            for r in c.execute(f"SELECT DISTINCT code FROM {table} WHERE code IS NOT NULL").fetchall():
+                c.execute(f"UPDATE {table} SET subject=? WHERE code=?",
+                          (ie.subject_name(r["code"]), r["code"]))
 
     def _raw(self):
         """One connection per thread, reused while the serverless instance stays warm."""
@@ -311,6 +349,12 @@ class DB:
     def assignment(self, aid):
         return self.q1("SELECT * FROM assignments WHERE id=?", (aid,))
 
+    def teaches_in_session(self, tid, cls, weekday, session):
+        """True if the timetable gives this teacher a lesson in cls on that weekday/session."""
+        return bool(self.q1(
+            "SELECT 1 FROM schedule WHERE teacher_id=? AND class_name=? AND weekday=? "
+            "AND period IN (%s)" % ",".join(map(str, PERIODS[session])), (tid, cls, weekday)))
+
     def can_mark_class(self, tid, cls):
         return cls in self.teacher_classes(tid)
 
@@ -380,55 +424,99 @@ class DB:
                 added += 1
         return added, skipped
 
-    # ------------------------------------------------- student attendance
-    def student_status_map(self, date, session, cls):
+    # ------------------------------------------------- student attendance (per lesson)
+    def lesson(self, cls, weekday, period):
+        """Timetable cell -> {period, subject, teacher_id, teacher, code} or None."""
+        return self.q1("SELECT s.period, s.subject, s.teacher_id, s.code, t.name AS teacher "
+                       "FROM schedule s LEFT JOIN teachers t ON t.id=s.teacher_id "
+                       "WHERE s.class_name=? AND s.weekday=? AND s.period=?", (cls, weekday, period))
+
+    def class_lessons(self, cls, weekday):
+        return self.q("SELECT s.class_name, s.period, s.subject, s.teacher_id, s.code, t.name AS teacher "
+                      "FROM schedule s LEFT JOIN teachers t ON t.id=s.teacher_id "
+                      "WHERE s.class_name=? AND s.weekday=? ORDER BY s.period", (cls, weekday))
+
+    def teacher_lessons(self, tid, weekday):
+        return self.q("SELECT s.class_name, s.period, s.subject, s.teacher_id, s.code, t.name AS teacher "
+                      "FROM schedule s LEFT JOIN teachers t ON t.id=s.teacher_id "
+                      "WHERE s.teacher_id=? AND s.weekday=? ORDER BY s.period, s.class_name",
+                      (tid, weekday))
+
+    def lesson_status_map(self, date, period, cls):
         return {r["student_id"]: r["status"] for r in self.q(
-            "SELECT student_id,status FROM student_att WHERE date=? AND session=? AND class_name=?",
-            (date, session, cls))}
+            "SELECT student_id,status FROM lesson_att WHERE date=? AND period=? AND class_name=?",
+            (date, period, cls))}
 
-    def set_student_status(self, date, session, cls, sid, status, by):
+    def save_lesson(self, date, period, cls, marks, subject, teacher_id, by, finish):
+        """marks: {student_id: status}. finish=True: unmarked students become present and
+        the lesson counts as taken."""
+        now = now_iso()
         with self.conn() as c:
-            c.execute(
-                "INSERT INTO student_att(date,session,class_name,student_id,status,marked_by,updated_at) "
-                "VALUES(?,?,?,?,?,?,?) ON CONFLICT(date,session,student_id) DO UPDATE SET "
-                "status=excluded.status, marked_by=excluded.marked_by, updated_at=excluded.updated_at",
-                (date, session, cls, sid, status, by, now_iso()))
+            have = {r["student_id"] for r in c.execute(
+                "SELECT student_id FROM lesson_att WHERE date=? AND period=? AND class_name=?",
+                (date, period, cls))}
+            rows = dict(marks)
+            if finish:
+                for s in self.students(cls):
+                    if s["id"] not in have and s["id"] not in rows:
+                        rows[s["id"]] = "P"
+            for sid, status in rows.items():
+                c.execute(
+                    "INSERT INTO lesson_att(date,period,class_name,student_id,status,subject,teacher_id,"
+                    "marked_by,updated_at) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(date,period,student_id) "
+                    "DO UPDATE SET status=excluded.status, subject=excluded.subject, "
+                    "teacher_id=excluded.teacher_id, marked_by=excluded.marked_by, "
+                    "updated_at=excluded.updated_at",
+                    (date, period, cls, sid, status, subject, teacher_id, by, now))
+            if finish:
+                c.execute("INSERT INTO lessons_taken VALUES(?,?,?,?,?,?,?) ON CONFLICT(date,period,class_name) "
+                          "DO UPDATE SET subject=excluded.subject, teacher_id=excluded.teacher_id, "
+                          "taken_by=excluded.taken_by, taken_at=excluded.taken_at",
+                          (date, period, cls, subject, teacher_id, by, now))
 
-    def finish_student_att(self, date, session, cls, by):
-        """Unmarked students become present; the session is recorded as taken."""
-        have = self.student_status_map(date, session, cls)
-        for s in self.students(cls):
-            if s["id"] not in have:
-                self.set_student_status(date, session, cls, s["id"], "P", by)
-        with self.conn() as c:
-            c.execute("INSERT INTO att_sessions VALUES(?,?,?,?,?) ON CONFLICT(date,session,class_name) "
-                      "DO UPDATE SET taken_by=excluded.taken_by, taken_at=excluded.taken_at",
-                      (date, session, cls, by, now_iso()))
+    def taken_periods(self, date, cls=None):
+        """{(class, period)} recorded on that date."""
+        if cls:
+            rows = self.q("SELECT class_name, period FROM lessons_taken WHERE date=? AND class_name=?",
+                          (date, cls))
+        else:
+            rows = self.q("SELECT class_name, period FROM lessons_taken WHERE date=?", (date,))
+        return {(r["class_name"], r["period"]) for r in rows}
 
-    def session_taken(self, date, session, cls):
-        return bool(self.q1("SELECT 1 FROM att_sessions WHERE date=? AND session=? AND class_name=?",
-                            (date, session, cls)))
-
-    def class_summary(self, date, session, cls):
+    def lesson_summary(self, date, period, cls):
         counts = {s: 0 for s in STATUSES}
-        for st in self.student_status_map(date, session, cls).values():
+        for st in self.lesson_status_map(date, period, cls).values():
             counts[st] += 1
         return counts
 
-    def class_not_present(self, date, session, cls):
-        m = self.student_status_map(date, session, cls)
-        return [(s, m[s["id"]]) for s in self.students(cls) if m.get(s["id"], "P") != "P"]
+    def absences(self, date_from, date_to, cls=None, student_id=None):
+        """Not-present records with student, time, subject and teacher."""
+        sql = ("SELECT a.date, a.period, a.class_name, a.status, a.subject, s.id AS student_id, "
+               "s.no, s.name, s.code, t.name AS teacher FROM lesson_att a "
+               "JOIN students s ON s.id=a.student_id LEFT JOIN teachers t ON t.id=a.teacher_id "
+               "WHERE a.status<>'P' AND a.date>=? AND a.date<=?")
+        args = [date_from, date_to]
+        if cls:
+            sql += " AND a.class_name=?"
+            args.append(cls)
+        if student_id:
+            sql += " AND a.student_id=?"
+            args.append(student_id)
+        return self.q(sql + " ORDER BY a.date, a.class_name, a.period, s.no", args)
 
     def month_student_report(self, ym, cls):
-        """-> ([(student, {A:n,L:n,E:n})], sessions_recorded)"""
+        """-> ([(student, {A:n,L:n,E:n})], lessons_recorded)"""
         per = {}
         for r in self.q(
-                "SELECT student_id,status,COUNT(*) n FROM student_att "
+                "SELECT student_id,status,COUNT(*) n FROM lesson_att "
                 "WHERE class_name=? AND date LIKE ? GROUP BY student_id,status", (cls, ym + "%")):
             per.setdefault(r["student_id"], {})[r["status"]] = r["n"]
-        days = self.q1("SELECT COUNT(*) n FROM att_sessions WHERE class_name=? AND date LIKE ?",
-                       (cls, ym + "%"))["n"]
-        return [(s, per.get(s["id"], {})) for s in self.students(cls)], days
+        lessons = self.q1("SELECT COUNT(*) n FROM lessons_taken WHERE class_name=? AND date LIKE ?",
+                          (cls, ym + "%"))["n"]
+        return [(s, per.get(s["id"], {})) for s in self.students(cls)], lessons
+
+    def find_student(self, code):
+        return self.q("SELECT * FROM students WHERE code=?", (code,))
 
     # ------------------------------------------------- teacher attendance
     def teachers_for_session(self, weekday, session, include_all=False):
@@ -492,7 +580,7 @@ class DB:
 
     # --------------------------------------------------------------- scores
     def exams(self):
-        return self.q("SELECT * FROM exams ORDER BY id")
+        return self.q("SELECT * FROM exams ORDER BY ord, id")
 
     def exam(self, eid):
         return self.q1("SELECT * FROM exams WHERE id=?", (eid,))
@@ -517,22 +605,53 @@ class DB:
 
     # ---------------------------------------------------------------- admin
     def attendance_overview(self, date, weekday):
-        """Per session: classes with lessons, which are still pending, totals, teachers."""
+        """Per session: lessons in the timetable, which classes still have lessons without
+        attendance, totals of the records, teachers not present."""
+        lessons = self.q("SELECT class_name, period FROM schedule WHERE weekday=?", (weekday,))
+        taken = self.taken_periods(date)
+        counts = {(r["period"], r["status"]): r["n"] for r in self.q(
+            "SELECT period, status, COUNT(*) n FROM lesson_att WHERE date=? GROUP BY period, status",
+            (date,))}
         res = {}
-        for session in SESSIONS:
-            classes = [c["name"] for c in self.classes()
-                       if session in self.class_sessions(c["name"], weekday)]
-            pending = [c for c in classes if not self.session_taken(date, session, c)
-                       and self.students(c)]
-            totals = {s: 0 for s in STATUSES}
-            for c in classes:
-                for k, v in self.class_summary(date, session, c).items():
-                    totals[k] += v
+        for session, ps in PERIODS.items():
+            mine = [r for r in lessons if r["period"] in ps]
+            classes = sorted({r["class_name"] for r in mine}, key=ie.class_sort_key)
+            pending = sorted({r["class_name"] for r in mine
+                              if (r["class_name"], r["period"]) not in taken}, key=ie.class_sort_key)
+            totals = {s: sum(counts.get((p, s), 0) for p in ps) for s in STATUSES}
             tmap = self.teacher_status_map(date, session)
             res[session] = {
                 "classes": classes, "pending": pending, "totals": totals,
+                "lessons": len(mine), "taken": sum(1 for r in mine
+                                                   if (r["class_name"], r["period"]) in taken),
                 "teacher_taken": self.teacher_session_taken(date, session),
                 "teacher_not_present": [(self.teacher(tid), st) for tid, st in tmap.items()
                                         if st != "P"],
             }
         return res
+
+    # --------------------------------------------------------------- score sheet
+    def class_subjects(self, cls):
+        """Teaching subjects of a class (from assignments and the timetable)."""
+        rows = self.q("SELECT DISTINCT subject FROM assignments WHERE class_name=? UNION "
+                      "SELECT DISTINCT subject FROM schedule WHERE class_name=?", (cls, cls))
+        return {r["subject"] for r in rows if r["subject"]}
+
+    def score_sheet(self, cls, eid):
+        """-> (columns, [(student, {column: score})]). Columns: the school's standard list,
+        then any other subject this class is scored in."""
+        cols = list(ie.SCORE_SUBJECTS)
+        extra = set()
+        for subj in self.class_subjects(cls):
+            for part in ie.score_parts(subj):
+                if part not in cols and part in ie.SUBJECT_NAMES.values():
+                    extra.add(part)
+        per = {}
+        for r in self.q("SELECT sc.student_id, sc.subject, sc.score FROM scores sc "
+                        "JOIN students s ON s.id=sc.student_id WHERE s.class_name=? AND sc.exam_id=?",
+                        (cls, eid)):
+            per.setdefault(r["student_id"], {})[r["subject"]] = r["score"]
+            if r["subject"] not in cols:
+                extra.add(r["subject"])
+        cols += sorted(extra)
+        return cols, [(s, per.get(s["id"], {})) for s in self.students(cls)]

@@ -1,7 +1,7 @@
 """Framework-free JSON API for the Mini App.
 
 handle(app, method, path, query, body, init_data) -> Resp
-server.py (aiohttp) and dev_server.py (stdlib) are thin adapters around it.
+api/index.py (the Vercel function) is a thin adapter around it.
 """
 import datetime as dt
 import hashlib
@@ -11,8 +11,9 @@ import re
 import time
 from urllib.parse import parse_qsl
 
-from _db import PERIODS, SESSIONS, STATUSES, WEEKDAYS
-from _reports import build_export
+import _excel as ie
+import _reports as reports
+from _db import MONTHS, PERIOD_TIME, PERIODS, SESSIONS, STATUSES, WEEKDAYS, periods_time, session_of
 
 TZ = dt.timezone(dt.timedelta(hours=7))
 ADMIN_ROLES = {"នាយក", "នាយករង", "នាយិការង", "លេខា"}
@@ -33,7 +34,8 @@ class App:
     def __init__(self, db, bot_token="", admin_ids=(), dev_user=None):
         self.db, self.bot_token = db, bot_token
         self.admin_ids = set(admin_ids)
-        self.dev_user = dev_user      # {"id":..} - only the stdlib dev server sets this
+        self.dev_user = dev_user      # {"id":..} - local testing only
+        self.start_link = None        # code -> "https://t.me/<bot>?start=<code>" (set by index.py)
 
 
 def today():
@@ -80,8 +82,22 @@ class Ctx:
         self.is_admin = self.tg in app.admin_ids or bool(
             self.teacher and self.teacher["role"] in ADMIN_ROLES)
 
+    @property
+    def homeroom(self):
+        return self.teacher["homeroom"] if self.teacher else None
+
     def can_class(self, cls):
+        """May see this class (attendance list, monthly report)."""
         return self.is_admin or bool(self.teacher and self.db.can_mark_class(self.teacher["id"], cls))
+
+    def can_mark(self, lesson, cls):
+        """May record attendance for this timetable lesson: admins always; the homeroom
+        teacher for their own class; any other teacher only for their own lesson."""
+        if self.is_admin:
+            return True
+        if not self.teacher or not lesson:
+            return False
+        return self.homeroom == cls or lesson["teacher_id"] == self.teacher["id"]
 
 
 # ---------------------------------------------------------------- helpers
@@ -97,6 +113,15 @@ def parse_date(s, ctx, writing=True):
     return d, None
 
 
+def parse_periods(v):
+    """'1,2' / [1, 2] -> [1, 2] (valid periods, sorted)."""
+    items = v.split(",") if isinstance(v, str) else (v or [])
+    out = sorted({int(x) for x in items if str(x).strip()})
+    if not out or any(p not in PERIOD_TIME for p in out):
+        raise ValueError("bad period")
+    return out
+
+
 def valid_marks(marks):
     return isinstance(marks, dict) and all(v in STATUSES for v in marks.values())
 
@@ -109,6 +134,31 @@ def session_ok(s):
     return s in SESSIONS
 
 
+def group_lessons(rows):
+    """Consecutive periods of the same class, subject and teacher (same session) -> one block."""
+    blocks = []
+    for r in sorted(rows, key=lambda r: (ie.class_sort_key(r["class_name"]), r["period"])):
+        last = blocks[-1] if blocks else None
+        if (last and last["class"] == r["class_name"] and last["subject"] == r["subject"]
+                and last["teacher_id"] == r["teacher_id"] and last["periods"][-1] == r["period"] - 1
+                and session_of(r["period"]) == session_of(last["periods"][0])):
+            last["periods"].append(r["period"])
+        else:
+            blocks.append({"class": r["class_name"], "subject": r["subject"],
+                           "teacher_id": r["teacher_id"], "teacher": r["teacher"],
+                           "periods": [r["period"]], "unresolved": r["teacher_id"] is None,
+                           "code": r["code"]})
+    blocks.sort(key=lambda b: (b["periods"][0], ie.class_sort_key(b["class"])))
+    return blocks
+
+
+def block_json(ctx, b, taken):
+    return {**{k: b[k] for k in ("class", "subject", "teacher", "periods", "unresolved")},
+            "session": session_of(b["periods"][0]), "time": periods_time(b["periods"]),
+            "taken": all((b["class"], p) in taken for p in b["periods"]),
+            "can_mark": ctx.can_mark(b, b["class"])}
+
+
 # ---------------------------------------------------------------- handlers
 def h_me(ctx, q, b):
     db = ctx.db
@@ -116,29 +166,25 @@ def h_me(ctx, q, b):
     wd = d.isoweekday()
     names = ([c["name"] for c in db.classes()] if ctx.is_admin
              else db.teacher_classes(ctx.teacher["id"]) if ctx.teacher else [])
-    classes = []
-    for c in db.classes():
-        if c["name"] in names:
-            sess = db.class_sessions(c["name"], wd)
-            classes.append({
-                "name": c["name"], "grade": c["grade"], "count": len(db.students(c["name"])),
-                "homeroom": bool(ctx.teacher and ctx.teacher["homeroom"] == c["name"]),
-                "sessions": {s: {"taken": db.session_taken(d.isoformat(), s, c["name"])}
-                             for s in sess}})
+    classes = [{"name": c["name"], "grade": c["grade"], "count": len(db.students(c["name"])),
+                "homeroom": ctx.homeroom == c["name"]}
+               for c in db.classes() if c["name"] in names]
     my_day, assignments = [], []
     if ctx.teacher:
-        my_day = [{"period": p, "class": c, "subject": s, "session": ("am" if p <= 4 else "pm")}
-                  for p, c, s in db.teacher_day(ctx.teacher["id"], wd)]
-        assignments = [{"id": a["id"], "subject": a["subject"], "class": a["class_name"]}
+        taken = db.taken_periods(d.isoformat())
+        my_day = [block_json(ctx, x, taken)
+                  for x in group_lessons(db.teacher_lessons(ctx.teacher["id"], wd))]
+        assignments = [{"id": a["id"], "subject": a["subject"], "class": a["class_name"],
+                        "parts": ie.score_parts(a["subject"])}
                        for a in db.teacher_assignments(ctx.teacher["id"])]
     return Resp(200, {
         "user": ctx.user, "teacher": person(ctx.teacher) if ctx.teacher else None,
-        "is_admin": ctx.is_admin, "classes": classes,
+        "is_admin": ctx.is_admin, "homeroom": ctx.homeroom, "classes": classes,
         "all_classes": [c["name"] for c in db.classes()], "assignments": assignments,
         "my_day": my_day, "weekday": wd, "weekday_name": WEEKDAYS.get(wd, "អាទិត្យ"),
         "exams": [{"id": e["id"], "name": e["name"], "max": e["max_score"]} for e in db.exams()],
-        "today": d.isoformat(), "window_days": EDIT_WINDOW_DAYS,
-        "sessions": SESSIONS, "weekdays": WEEKDAYS,
+        "today": d.isoformat(), "window_days": EDIT_WINDOW_DAYS, "period_time": PERIOD_TIME,
+        "sessions": SESSIONS, "weekdays": WEEKDAYS, "months": MONTHS,
     })
 
 
@@ -151,50 +197,86 @@ def h_link(ctx, q, b):
     return Resp(200, {"ok": True, "name": t["name"]})
 
 
+def h_lessons(ctx, q, b):
+    """Lessons of a day: ?class=7A -> that class's timetable; else my lessons (+ homeroom)."""
+    d, e = parse_date(q.get("date") or today().isoformat(), ctx, writing=False)
+    if e:
+        return e
+    wd, iso = d.isoweekday(), d.isoformat()
+    cls = q.get("class")
+    if cls:
+        if not ctx.can_class(cls):
+            return err(403, "មិនមានសិទ្ធិ")
+        rows = ctx.db.class_lessons(cls, wd)
+    elif ctx.teacher:
+        rows = list(ctx.db.teacher_lessons(ctx.teacher["id"], wd))
+        if ctx.homeroom:
+            mine = {r["period"] for r in rows if r["class_name"] == ctx.homeroom}
+            rows += [r for r in ctx.db.class_lessons(ctx.homeroom, wd) if r["period"] not in mine]
+    else:
+        rows = []
+    taken = ctx.db.taken_periods(iso)
+    return Resp(200, {"date": iso, "weekday": wd, "class": cls,
+                      "lessons": [block_json(ctx, x, taken) for x in group_lessons(rows)]})
+
+
+def _lessons_for(ctx, cls, d, periods):
+    les = [ctx.db.lesson(cls, d.isoweekday(), p) for p in periods]
+    return None if any(x is None for x in les) else les
+
+
 def h_att_students_get(ctx, q, b):
-    cls, session = q.get("class", ""), q.get("session", "")
+    cls = q.get("class", "")
     if not ctx.can_class(cls):
         return err(403, "មិនមានសិទ្ធិ")
-    if not session_ok(session):
-        return err(400, "ពេលមិនត្រឹមត្រូវ")
     d, e = parse_date(q.get("date"), ctx, writing=False)
     if e:
         return e
+    periods = parse_periods(q.get("periods") or q.get("period"))
     iso = d.isoformat()
-    st = ctx.db.student_status_map(iso, session, cls)
-    has_lessons = session in ctx.db.class_sessions(cls, d.isoweekday())
+    les = _lessons_for(ctx, cls, d, periods)
+    students = ctx.db.students(cls)
+    if les is None:
+        return Resp(200, {"class": cls, "date": iso, "periods": periods, "has_lessons": False,
+                          "editable": False, "can_mark": False, "students": []})
+    can_mark = all(ctx.can_mark(x, cls) for x in les)
+    st = ctx.db.lesson_status_map(iso, periods[0], cls)
+    taken = ctx.db.taken_periods(iso, cls)
     return Resp(200, {
-        "class": cls, "date": iso, "session": session, "has_lessons": has_lessons,
-        "taken": ctx.db.session_taken(iso, session, cls),
-        "editable": has_lessons and (ctx.is_admin or (today() - d).days <= EDIT_WINDOW_DAYS),
+        "class": cls, "date": iso, "periods": periods, "has_lessons": True,
+        "subject": les[0]["subject"], "teacher": les[0]["teacher"], "time": periods_time(periods),
+        "taken": all((cls, p) in taken for p in periods), "can_mark": can_mark,
+        "editable": can_mark and (ctx.is_admin or (today() - d).days <= EDIT_WINDOW_DAYS),
         "students": [{"id": s["id"], "no": i, "name": s["name"], "sex": s["sex"],
-                      "status": st.get(s["id"])}
-                     for i, s in enumerate(ctx.db.students(cls), 1)]})
+                      "status": st.get(s["id"])} for i, s in enumerate(students, 1)]})
 
 
 def h_att_students_post(ctx, q, b):
-    cls, session = b.get("class", ""), b.get("session", "")
+    cls = b.get("class", "")
     if not ctx.can_class(cls):
         return err(403, "មិនមានសិទ្ធិ")
-    if not session_ok(session):
-        return err(400, "ពេលមិនត្រឹមត្រូវ")
     d, e = parse_date(b.get("date"), ctx)
     if e:
         return e
-    if session not in ctx.db.class_sessions(cls, d.isoweekday()):
-        return err(400, "ថ្នាក់នេះគ្មានម៉ោងសិក្សាក្នុងពេលនេះទេ")
+    periods = parse_periods(b.get("periods") or b.get("period"))
+    les = _lessons_for(ctx, cls, d, periods)
+    if les is None:
+        return err(400, "ថ្នាក់នេះគ្មានម៉ោងសិក្សាក្នុងម៉ោងនេះទេ")
+    if not all(ctx.can_mark(x, cls) for x in les):
+        return err(403, "អ្នកគ្មានម៉ោងបង្រៀនថ្នាក់នេះក្នុងម៉ោងនេះទេ")
     marks = b.get("marks", {})
     if not valid_marks(marks):
         return err(400, "ស្ថានភាពមិនត្រឹមត្រូវ")
     ids = {s["id"] for s in ctx.db.students(cls)}
-    if any(int(sid) not in ids for sid in marks):
+    marks = {int(k): v for k, v in marks.items()}
+    if any(sid not in ids for sid in marks):
         return err(400, "សិស្សមិនស្ថិតក្នុងថ្នាក់នេះ")
     iso = d.isoformat()
-    for sid, status in marks.items():
-        ctx.db.set_student_status(iso, session, cls, int(sid), status, ctx.tg)
-    if b.get("finish"):
-        ctx.db.finish_student_att(iso, session, cls, ctx.tg)
-    return Resp(200, {"ok": True, "summary": ctx.db.class_summary(iso, session, cls)})
+    for x in les:
+        teacher_id = x["teacher_id"] or (ctx.teacher["id"] if ctx.teacher else None)
+        ctx.db.save_lesson(iso, x["period"], cls, marks, x["subject"], teacher_id, ctx.tg,
+                           bool(b.get("finish")))
+    return Resp(200, {"ok": True, "summary": ctx.db.lesson_summary(iso, periods[0], cls)})
 
 
 def h_att_teachers_get(ctx, q, b):
@@ -253,14 +335,23 @@ def _own_assignment(ctx, aid):
     return a if (ctx.teacher and a and a["teacher_id"] == ctx.teacher["id"]) else None
 
 
+def _part(a, v):
+    """Score column for this assignment: Khmer has three, other subjects one."""
+    parts = ie.score_parts(a["subject"])
+    return v if v in parts else (parts[0] if len(parts) == 1 and not v else None)
+
+
 def h_scores_get(ctx, q, b):
     a = _own_assignment(ctx, q.get("aid"))
     e = ctx.db.exam(int(q.get("exam") or 0))
     if not a or not e:
         return err(403, "មិនមានសិទ្ធិ")
-    sm = ctx.db.score_map(a["class_name"], a["subject"], e["id"])
+    part = _part(a, q.get("part"))
+    if not part:
+        return err(400, "សូមជ្រើសផ្នែកមុខវិជ្ជា")
+    sm = ctx.db.score_map(a["class_name"], part, e["id"])
     return Resp(200, {
-        "subject": a["subject"], "class": a["class_name"],
+        "subject": a["subject"], "part": part, "class": a["class_name"],
         "exam": {"id": e["id"], "name": e["name"], "max": e["max_score"]},
         "students": [{"id": s["id"], "no": i, "name": s["name"], "score": sm.get(s["id"])}
                      for i, s in enumerate(ctx.db.students(a["class_name"]), 1)]})
@@ -271,6 +362,9 @@ def h_scores_post(ctx, q, b):
     e = ctx.db.exam(int(b.get("exam") or 0))
     if not a or not e:
         return err(403, "មិនមានសិទ្ធិ")
+    part = _part(a, b.get("part"))
+    if not part:
+        return err(400, "សូមជ្រើសផ្នែកមុខវិជ្ជា")
     ids = {s["id"] for s in ctx.db.students(a["class_name"])}
     clean = {}
     for sid, v in (b.get("scores") or {}).items():
@@ -286,7 +380,7 @@ def h_scores_post(ctx, q, b):
             return err(400, f"ពិន្ទុត្រូវនៅចន្លោះ 0–{e['max_score']:g}")
         clean[int(sid)] = v
     for sid, v in clean.items():
-        ctx.db.set_score(sid, a["subject"], e["id"], v, ctx.tg)
+        ctx.db.set_score(sid, part, e["id"], v, ctx.tg)
     return Resp(200, {"ok": True, "saved": len(clean)})
 
 
@@ -312,24 +406,25 @@ def h_schedule(ctx, q, b):
                       "all_classes": [c["name"] for c in db.classes()]})
 
 
+def _ym(q):
+    ym = q.get("ym") or today().strftime("%Y-%m")
+    if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", ym):
+        raise ValueError("bad month")
+    return ym
+
+
 def h_report_class(ctx, q, b):
     cls = q.get("class", "")
     if not ctx.can_class(cls):
         return err(403, "មិនមានសិទ្ធិ")
-    ym = q.get("ym") or today().strftime("%Y-%m")
-    if not re.fullmatch(r"\d{4}-\d{2}", ym):
-        return err(400, "ខែមិនត្រឹមត្រូវ")
-    data, rec = ctx.db.month_student_report(ym, cls)
-    td = today()
-    sessions = {}
-    for s in ctx.db.class_sessions(cls, td.isoweekday()):
-        sessions[s] = {
-            "taken": ctx.db.session_taken(td.isoformat(), s, cls),
-            "summary": ctx.db.class_summary(td.isoformat(), s, cls),
-            "absent": [{"name": st["name"], "status": k}
-                       for st, k in ctx.db.class_not_present(td.isoformat(), s, cls)]}
+    ym = _ym(q)
+    data, lessons = ctx.db.month_student_report(ym, cls)
+    td = today().isoformat()
+    absent_today = [{"name": r["name"], "status": r["status"], "period": r["period"],
+                     "subject": r["subject"]} for r in ctx.db.absences(td, td, cls=cls)]
     return Resp(200, {
-        "class": cls, "ym": ym, "recorded_sessions": rec, "today": sessions,
+        "class": cls, "ym": ym, "recorded_lessons": lessons, "absent_today": absent_today,
+        "can_scores": ctx.is_admin or ctx.homeroom == cls,
         "students": [{"no": i, "name": s["name"], "A": c.get("A", 0), "L": c.get("L", 0),
                       "E": c.get("E", 0)} for i, (s, c) in enumerate(data, 1)]})
 
@@ -342,21 +437,57 @@ def h_overview(ctx, q, b):
     return Resp(200, {"date": d.isoformat(), "weekday_name": WEEKDAYS.get(d.isoweekday(), "អាទិត្យ"),
                       "sessions": {
         s: {"classes": len(o["classes"]), "pending": o["pending"], "totals": o["totals"],
-            "teacher_taken": o["teacher_taken"],
+            "lessons": o["lessons"], "taken": o["taken"], "teacher_taken": o["teacher_taken"],
             "teacher_not_present": [{"name": t["name"], "status": st}
                                     for t, st in o["teacher_not_present"]]}
         for s, o in ov.items()}})
 
 
-def h_export(ctx, q, b):
-    if not ctx.is_admin:
-        return err(403, "សម្រាប់អ្នកគ្រប់គ្រង")
-    ym = q.get("ym") or today().strftime("%Y-%m")
-    if not re.fullmatch(r"\d{4}-\d{2}", ym):
-        return err(400, "ខែមិនត្រឹមត្រូវ")
-    return Resp(200, build_export(ctx.db, ym),
-                ctype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                filename=f"attendance_scores_{ym}.xlsx")
+XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+
+def h_report_file(ctx, q, b):
+    """?kind=daily|monthly|class|scores|qr &fmt=xlsx|pdf  (+date / ym / class / exam)"""
+    kind, fmt = q.get("kind"), q.get("fmt", "xlsx")
+    if fmt not in ("xlsx", "pdf"):
+        return err(400, "ទម្រង់មិនត្រឹមត្រូវ")
+    db = ctx.db
+    if kind == "daily":
+        if not ctx.is_admin:
+            return err(403, "សម្រាប់អ្នកគ្រប់គ្រង")
+        d, e = parse_date(q.get("date") or today().isoformat(), ctx, writing=False)
+        if e:
+            return e
+        rep = reports.daily(db, d)
+    elif kind == "monthly":
+        if not ctx.is_admin:
+            return err(403, "សម្រាប់អ្នកគ្រប់គ្រង")
+        rep = reports.monthly(db, _ym(q))
+    elif kind == "class":
+        cls = q.get("class", "")
+        if not ctx.can_class(cls):
+            return err(403, "មិនមានសិទ្ធិ")
+        rep = reports.class_month(db, cls, _ym(q))
+    elif kind == "scores":
+        cls = q.get("class") or ctx.homeroom or ""
+        if not (ctx.is_admin or (ctx.homeroom and ctx.homeroom == cls)):
+            return err(403, "សម្រាប់គ្រូបន្ទុកថ្នាក់ ឬអ្នកគ្រប់គ្រង")
+        e = db.exam(int(q.get("exam") or 0))
+        if not e or not any(c["name"] == cls for c in db.classes()):
+            return err(400, "សូមជ្រើសថ្នាក់ និងការប្រលង")
+        rep = reports.score_sheet(db, cls, e)
+    elif kind == "qr":
+        if not ctx.is_admin:
+            return err(403, "សម្រាប់អ្នកគ្រប់គ្រង")
+        if not getattr(ctx.app, "start_link", None):
+            return err(500, "bot មិនទាន់រួចរាល់")
+        return Resp(200, reports.qr_cards(db, ctx.app.start_link), ctype="application/pdf",
+                    filename="teacher_login_qr.pdf")
+    else:
+        return err(400, "របាយការណ៍មិនត្រឹមត្រូវ")
+    if fmt == "pdf":
+        return Resp(200, reports.to_pdf(rep), ctype="application/pdf", filename=rep["file"] + ".pdf")
+    return Resp(200, reports.to_xlsx(rep), ctype=XLSX, filename=rep["file"] + ".xlsx")
 
 
 def h_admin_info(ctx, q, b):
@@ -367,6 +498,22 @@ def h_admin_info(ctx, q, b):
                       "code": None if t["tg_id"] else t["link_code"]}
                      for t in ctx.db.all_teachers()],
         "issues": ctx.db.timetable_issues()})
+
+
+def h_admin_qr(ctx, q, b):
+    """QR code that opens the bot and links the teacher's Telegram account in one tap."""
+    if not ctx.is_admin:
+        return err(403, "សម្រាប់អ្នកគ្រប់គ្រង")
+    t = ctx.db.teacher(int(q.get("id") or 0))
+    if not t:
+        return err(404, "រកមិនឃើញ")
+    if t["tg_id"]:
+        return err(409, "គ្រូនេះបានភ្ជាប់គណនីរួចហើយ")
+    link = ctx.app.start_link(t["link_code"]) if getattr(ctx.app, "start_link", None) else None
+    if not link:
+        return err(500, "bot មិនទាន់រួចរាល់ (ពិនិត្យ /api/status)")
+    return Resp(200, {"name": t["name"], "code": t["link_code"], "link": link,
+                      "svg": reports.qr_svg(link)})
 
 
 def h_unlink(ctx, q, b):
@@ -396,6 +543,7 @@ def h_exam(ctx, q, b):
 ROUTES = {
     ("GET", "/api/me"): h_me,
     ("POST", "/api/link"): h_link,
+    ("GET", "/api/att/lessons"): h_lessons,
     ("GET", "/api/att/students"): h_att_students_get,
     ("POST", "/api/att/students"): h_att_students_post,
     ("GET", "/api/att/teachers"): h_att_teachers_get,
@@ -405,8 +553,9 @@ ROUTES = {
     ("GET", "/api/schedule"): h_schedule,
     ("GET", "/api/report/class"): h_report_class,
     ("GET", "/api/report/overview"): h_overview,
-    ("GET", "/api/export"): h_export,
+    ("GET", "/api/report/file"): h_report_file,
     ("GET", "/api/admin"): h_admin_info,
+    ("GET", "/api/admin/qr"): h_admin_qr,
     ("POST", "/api/admin/unlink"): h_unlink,
     ("POST", "/api/admin/exam"): h_exam,
 }

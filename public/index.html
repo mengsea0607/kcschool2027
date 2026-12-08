@@ -95,6 +95,15 @@ input.sc.bad{border-color:var(--a);background:color-mix(in srgb,var(--a) 10%,tra
 .sw .chip{flex:1;text-align:center}
 .hide{display:none}
 .spin{text-align:center;color:var(--muted);padding:40px 0}
+.lesson{display:flex;gap:10px;align-items:center;background:var(--card);border:1px solid var(--line);border-radius:12px;
+  padding:10px 12px;margin:8px 0;cursor:pointer}
+.lesson>div:first-child{width:104px;flex:none;line-height:1.3}
+.lesson>div:first-child .small{display:block;font-size:11px;white-space:nowrap}
+.lesson .grow{min-width:0}
+.lesson.locked{opacity:.6}
+.mgrid{display:grid;grid-template-columns:repeat(4,1fr);gap:6px}
+.mgrid .chip{padding:6px 4px;font-size:13px}
+.qr svg{width:220px;height:220px;margin:10px auto;display:block;background:#fff;border-radius:8px}
 </style>
 </head>
 <body>
@@ -136,7 +145,8 @@ async function api(method, path, { query, body } = {}) {
       method, headers: { 'Content-Type': 'application/json', 'X-Init-Data': (TG && TG.initData) || '' },
       body: body ? JSON.stringify(body) : undefined });
   } catch (e) { throw new Error('មិនអាចតភ្ជាប់បានទេ សូមព្យាយាមម្តងទៀត'); }
-  if ((res.headers.get('content-type') || '').includes('spreadsheetml')) return res.blob();
+  const ct = res.headers.get('content-type') || '';
+  if (res.ok && (ct.includes('spreadsheetml') || ct.includes('pdf'))) return res.blob();
   const j = await res.json().catch(() => ({}));
   if (!res.ok) { const e = new Error(j.error || 'មានបញ្ហា'); e.status = res.status; throw e; }
   return j;
@@ -145,12 +155,13 @@ async function api(method, path, { query, body } = {}) {
 /* ---------- state ---------- */
 const S = {
   me: null, tab: 'home', more: null,
-  att: { cls: null, session: null, date: null, data: null, dirty: {} },
-  sc: { aid: null, exam: null, data: null, vals: {} },
+  att: { cls: null, date: null, lessons: null, sel: null, data: null, dirty: {} },
+  sc: { aid: null, part: null, exam: null, data: null, vals: {} },
   tt: { mode: 'me', cls: null, data: null },
   ta: { session: null, date: null, all: false, data: null, dirty: {} },
-  rp: { cls: null, data: null },
-  admin: null, overview: null,
+  rp: { cls: null, ym: null, data: null },
+  files: { date: null, ym: null, exam: null, scls: null, ccls: null },
+  admin: null, overview: null, qr: null,
 };
 const dirtyAny = () => Object.keys(S.att.dirty).length || Object.keys(S.ta.dirty).length || Object.keys(S.sc.vals).length;
 function setClosingGuard() { try { TG && (dirtyAny() ? TG.enableClosingConfirmation() : TG.disableClosingConfirmation()); } catch (e) {} }
@@ -164,7 +175,8 @@ async function boot() {
     $('#app').innerHTML = `<div class="card"><h1>🔒</h1><p>${esc(e.status === 401 ? 'សូមបើកកម្មវិធីនេះតាមរយៈ Telegram bot។' : e.message)}</p></div>`;
     return;
   }
-  S.att.date = S.me.today; S.ta.date = S.me.today;
+  S.att.date = S.me.today; S.ta.date = S.me.today; S.files.date = S.me.today;
+  S.rp.ym = S.files.ym = S.me.today.slice(0, 7);
   S.ta.session = nowSession();
   render();
 }
@@ -202,6 +214,35 @@ function viewLink() {
   <button class="btn block" data-act="link">ភ្ជាប់</button></div>`;
 }
 
+/* ---------- shared bits ---------- */
+const ptxt = ps => ps.length > 1 ? `ម៉ោង ${kh(ps[0])}-${kh(ps[ps.length - 1])}` : `ម៉ោង ${kh(ps[0])}`;
+const ym0 = () => S.me.today.slice(0, 7);
+const ymName = ym => `ខែ${MONTHS[+ym.slice(5)]} ${kh(ym.slice(0, 4))}`;
+function monthPicker(ym, act) {
+  const y = ym.slice(0, 4), cur = ym0();
+  let h = `<div class="row" style="margin:8px 0"><button class="chip" data-act="${act}" data-ym="${(+y - 1)}-${ym.slice(5)}">◀︎ ${kh(+y - 1)}</button>
+    <div class="grow" style="text-align:center"><b>ឆ្នាំ ${kh(y)}</b></div>
+    <button class="chip" data-act="${act}" data-ym="${(+y + 1)}-${ym.slice(5)}" ${+y + 1 > +cur.slice(0, 4) ? 'disabled style="opacity:.4"' : ''}>${kh(+y + 1)} ▶︎</button></div><div class="mgrid">`;
+  for (let m = 1; m <= 12; m++) {
+    const v = `${y}-${String(m).padStart(2, '0')}`;
+    h += `<button class="chip ${v === ym ? 'on' : ''}" data-act="${act}" data-ym="${v}" ${v > cur ? 'disabled style="opacity:.4"' : ''}>${MONTHS[m]}</button>`;
+  }
+  return h + `</div>`;
+}
+function dateNav(date, act) {
+  return `<div class="row" style="margin:8px 0"><button class="chip" data-act="${act}" data-n="-1">◀︎ មុន</button>
+    <div class="grow" style="text-align:center"><b>${fdate(date)}</b><div class="muted small">${esc(S.me.weekdays[wdOf(date)] || 'អាទិត្យ')}</div></div>
+    <button class="chip" data-act="${act}" data-n="1" ${date >= S.me.today ? 'disabled style="opacity:.4"' : ''}>បន្ទាប់ ▶︎</button></div>`;
+}
+const dlButtons = (q, label) => `<div class="row" style="margin-top:8px"><button class="btn grow" data-act="dl" data-q='${esc(JSON.stringify({ ...q, fmt: 'xlsx' }))}'>📊 Excel</button>
+  <button class="btn ghost grow" data-act="dl" data-q='${esc(JSON.stringify({ ...q, fmt: 'pdf' }))}'>📄 PDF</button></div>${label ? `<div class="muted small" style="margin-top:4px">${label}</div>` : ''}`;
+function lessonCard(l, i) {
+  return `<div class="lesson ${l.can_mark ? '' : 'locked'}" data-act="picklesson" data-i="${i}">
+    <div><b>${ptxt(l.periods)}</b> <span class="muted small">${kh(l.time)}</span></div>
+    <div class="grow"><b>${esc(l.class)}</b> · ${esc(l.subject || '?')}<div class="muted small">${l.teacher ? '👩‍🏫 ' + esc(l.teacher) : '⚠️ មិនស្គាល់គ្រូ'}</div></div>
+    <div>${l.taken ? '<span class="pill ok">✔️</span>' : (l.can_mark ? '<span class="pill wait">⏳</span>' : '🔒')}</div></div>`;
+}
+
 /* ---------- home ---------- */
 function viewHome() {
   const m = S.me;
@@ -210,24 +251,13 @@ function viewHome() {
     const items = m.my_day;
     h += `<div class="card"><h2 style="margin-top:0">📅 ម៉ោងបង្រៀនថ្ងៃនេះ</h2>`;
     if (!items.length) h += `<p class="muted" style="margin:0">${m.weekday === 7 ? 'ថ្ងៃអាទិត្យ — គ្មានម៉ោងសិក្សា' : 'គ្មានម៉ោងបង្រៀនថ្ងៃនេះទេ'}</p>`;
-    for (const s of ['am', 'pm']) {
-      const part = items.filter(i => i.session === s);
-      if (!part.length) continue;
-      h += `<div class="muted small" style="margin:10px 0 6px">${SESS[s]}</div><div class="row wrap">`;
-      const seen = new Set();
-      for (const i of part) {
-        const k = i.class + s; const first = !seen.has(k); seen.add(k);
-        h += `<button class="chip" data-act="goatt" data-cls="${i.class}" data-s="${s}">ម៉ោង ${kh(i.period)} · ${i.class} · ${esc(i.subject)}</button>`;
-      }
-      h += `</div>`;
-    }
-    h += `<p class="muted small" style="margin:10px 0 0">ចុចដើម្បីចុះអវត្តមានថ្នាក់នោះ</p></div>`;
+    h += items.map((l, i) => lessonCard(l, i).replace('data-act="picklesson"', 'data-act="homelesson"')).join('');
+    if (items.length) h += `<p class="muted small" style="margin:8px 0 0">ចុចលើម៉ោង ដើម្បីចុះអវត្តមាន</p>`;
+    h += `</div>`;
   }
-  if (m.is_admin) {
-    h += `<div class="card" id="ov"><h2 style="margin-top:0">📊 សង្ខេបថ្ងៃនេះ</h2><div class="spin" style="padding:10px">កំពុងផ្ទុក…</div></div>`;
-  }
+  if (m.is_admin) h += `<div class="card" id="ov"><h2 style="margin-top:0">📊 សង្ខេបថ្ងៃនេះ</h2><div class="spin" style="padding:10px">កំពុងផ្ទុក…</div></div>`;
   const mine = m.classes.filter(c => c.homeroom);
-  if (mine.length) h += `<div class="card small">⭐ អ្នកជាគ្រូបន្ទុកថ្នាក់ <b>${mine.map(c => c.name).join(', ')}</b> (${kh(mine[0].count)} នាក់)</div>`;
+  if (mine.length) h += `<div class="card small">⭐ អ្នកជាគ្រូបន្ទុកថ្នាក់ <b>${mine.map(c => c.name).join(', ')}</b> (${kh(mine[0].count)} នាក់) — អាចចុះអវត្តមានថ្នាក់នេះគ្រប់ម៉ោង និងទាញយកតារាងពិន្ទុ</div>`;
   return h;
 }
 async function loadOverview() {
@@ -239,33 +269,36 @@ async function loadOverview() {
       const d = o.sessions[s];
       if (!d.classes) { h += `<div class="muted small" style="margin:8px 0">${SESS[s]} — គ្មានម៉ោងសិក្សា</div>`; continue; }
       const t = d.totals;
-      h += `<div style="margin:10px 0 4px"><b>${SESS[s]}</b> <span class="muted small">(${kh(d.classes)} ថ្នាក់)</span></div>
-        <div class="counts small">សិស្ស <span>✅${kh(t.P)}</span><span>❌${kh(t.A)}</span><span>🕒${kh(t.L)}</span><span>📝${kh(t.E)}</span></div>
-        <div class="small">${d.pending.length ? `⏳ មិនទាន់ចុះ៖ ${esc(d.pending.join(', '))}` : '✔️ ចុះអវត្តមានគ្រប់ថ្នាក់'}</div>
+      h += `<div style="margin:10px 0 4px"><b>${SESS[s]}</b> <span class="muted small">(${kh(d.classes)} ថ្នាក់ · ចុះរួច ${kh(d.taken)}/${kh(d.lessons)} ម៉ោង)</span></div>
+        <div class="counts small">សិស្ស <span>❌${kh(t.A)}</span><span>🕒${kh(t.L)}</span><span>📝${kh(t.E)}</span></div>
+        <div class="small">${d.pending.length ? `⏳ ថ្នាក់មានម៉ោងមិនទាន់ចុះ៖ ${esc(d.pending.join(', '))}` : '✔️ ចុះអវត្តមានគ្រប់ម៉ោង'}</div>
         <div class="small">${d.teacher_taken ? (d.teacher_not_present.length ? '👩‍🏫 ' + d.teacher_not_present.map(x => esc(x.name) + ' ' + ICON[x.status]).join(', ') : '👩‍🏫 គ្រូមកគ្រប់គ្នា') : '👩‍🏫 មិនទាន់ចុះអវត្តមានគ្រូ'}</div>`;
     }
     box.innerHTML = h;
   } catch (e) { box.innerHTML = `<p class="err">${esc(e.message)}</p>`; }
 }
 
-/* ---------- student attendance ---------- */
+/* ---------- student attendance (per lesson) ---------- */
 function viewAtt() {
   const a = S.att, m = S.me;
-  let h = `<h2>📋 ជ្រើសថ្នាក់</h2><div class="row wrap">`;
-  for (const c of m.classes) {
-    h += `<button class="chip ${a.cls === c.name ? 'on' : ''}" data-act="pickcls" data-cls="${c.name}">${c.homeroom ? '⭐' : ''}${c.name}</button>`;
+  let h = `<h2>📋 ចុះអវត្តមាន</h2>` + dateNav(a.date, 'day');
+  if (m.is_admin || m.classes.length) {
+    h += `<div class="row wrap" style="margin-bottom:6px">${m.teacher ? `<button class="chip ${!a.cls ? 'on' : ''}" data-act="pickcls" data-cls="">ម៉ោងរបស់ខ្ញុំ</button>` : ''}` +
+      m.classes.map(c => `<button class="chip ${a.cls === c.name ? 'on' : ''}" data-act="pickcls" data-cls="${c.name}">${c.homeroom ? '⭐' : ''}${c.name}</button>`).join('') + `</div>`;
   }
-  h += `</div>`;
-  if (!a.cls) return h + `<p class="muted">ជ្រើសថ្នាក់ដើម្បីចាប់ផ្តើម</p>`;
-  h += `<div class="sw" style="margin:12px 0 8px">${['am','pm'].map(s =>
-    `<button class="chip ${a.session === s ? 'on' : ''}" data-act="picksess" data-s="${s}">${SESS[s]}</button>`).join('')}</div>`;
-  h += `<div class="row" style="margin-bottom:6px">
-    <button class="chip" data-act="day" data-n="-1">◀︎ មុន</button>
-    <div class="grow" style="text-align:center"><b>${fdate(a.date)}</b><div class="muted small">${esc(S.me.weekdays[wdOf(a.date)] || 'អាទិត្យ')}</div></div>
-    <button class="chip" data-act="day" data-n="1" ${a.date >= S.me.today ? 'disabled style="opacity:.4"' : ''}>បន្ទាប់ ▶︎</button></div>`;
+  if (!m.teacher && !a.cls) return h + `<p class="muted">ជ្រើសថ្នាក់ដើម្បីចាប់ផ្តើម</p>`;
+  if (!a.lessons) return h + `<div class="spin">កំពុងផ្ទុក…</div>`;
+  if (!a.sel) {
+    if (!a.lessons.length) return h + `<div class="card muted">គ្មានម៉ោងសិក្សាក្នុងថ្ងៃនេះទេ (តាមកាលវិភាគ)។</div>`;
+    return h + `<p class="muted small" style="margin:4px 0">ជ្រើសម៉ោង និងមុខវិជ្ជា៖</p>` + a.lessons.map(lessonCard).join('');
+  }
+  const l = a.sel;
+  h += `<div class="card" style="padding:10px 12px"><div class="row"><button class="chip" data-act="unsel">‹</button>
+    <div class="grow"><b>${esc(l.class)} · ${esc(l.subject || '?')}</b><div class="muted small">${ptxt(l.periods)} (${kh(l.time)})${l.teacher ? ' · ' + esc(l.teacher) : ''}</div></div></div></div>`;
   if (!a.data) return h + `<div class="spin">កំពុងផ្ទុក…</div>`;
   const d = a.data;
-  if (!d.has_lessons) return h + `<div class="card muted">ថ្នាក់ ${esc(d.class)} គ្មានម៉ោងសិក្សាក្នុងពេលនេះទេ (តាមកាលវិភាគ)។</div>`;
+  if (!d.has_lessons) return h + `<div class="card muted">គ្មានម៉ោងសិក្សាក្នុងម៉ោងនេះទេ។</div>`;
+  if (!d.can_mark) h += `<div class="card small">🔒 នេះមិនមែនជាម៉ោងបង្រៀនរបស់អ្នកទេ — មើលបាន តែមិនអាចចុះអវត្តមានបានទេ។</div>`;
   h += `<div class="row" style="justify-content:space-between"><span class="pill ${d.taken ? 'ok' : 'wait'}">${d.taken ? '✔️ បានរក្សាទុក' : '⏳ មិនទាន់រក្សាទុក'}</span>
     <button class="chip" data-act="allp" ${d.editable ? '' : 'disabled'}>✅ ទាំងអស់មកដល់</button></div>
     <div class="legend">${Object.keys(ICON).map(k => `<span>${ICON[k]} ${LABEL[k]}</span>`).join('')}</div>
@@ -290,16 +323,25 @@ function attCounts() {
 }
 function drawAttBar() {
   const a = S.att, d = a.data;
-  if (S.tab !== 'att' || !d || !d.has_lessons) { $('#bar').innerHTML = ''; return; }
+  if (S.tab !== 'att' || !a.sel || !d || !d.has_lessons) { $('#bar').innerHTML = ''; return; }
   const c = attCounts(), n = Object.keys(a.dirty).length;
   $('#bar').innerHTML = `<div class="savebar"><div class="counts small">${['P','A','L','E'].map(k => `<span>${ICON[k]}${kh(c[k])}</span>`).join('')}</div>
     <button class="btn" data-act="saveatt" ${d.editable ? '' : 'disabled'}>💾 ${d.taken && !n ? 'រក្សាទុកម្តងទៀត' : 'រក្សាទុក'}${n ? ' (' + kh(n) + ')' : ''}</button></div>`;
 }
+async function loadLessons() {
+  const a = S.att; a.lessons = null; a.sel = null; a.data = null; a.dirty = {}; render();
+  if (!S.me.teacher && !a.cls) return;
+  try {
+    const r = await api('GET', '/api/att/lessons', { query: a.cls ? { date: a.date, class: a.cls } : { date: a.date } });
+    a.lessons = r.lessons;
+  } catch (e) { toast(e.message); a.lessons = []; }
+  render();
+}
 async function loadAtt() {
-  const a = S.att; if (!a.cls || !a.session) return;
+  const a = S.att, l = a.sel; if (!l) return;
   a.data = null; a.dirty = {}; render();
   try {
-    a.data = await api('GET', '/api/att/students', { query: { class: a.cls, session: a.session, date: a.date } });
+    a.data = await api('GET', '/api/att/students', { query: { class: l.class, date: a.date, periods: l.periods.join(',') } });
   } catch (e) { toast(e.message); }
   render();
 }
@@ -312,12 +354,18 @@ function viewScore() {
   let h = `<h2>📝 មុខវិជ្ជា · ថ្នាក់</h2><div class="row wrap">` + m.assignments.map(a =>
     `<button class="chip ${s.aid === a.id ? 'on' : ''}" data-act="pickasg" data-id="${a.id}">${esc(a.subject)} · ${a.class}</button>`).join('') + `</div>`;
   if (!s.aid) return h + `<p class="muted">ជ្រើសមុខវិជ្ជា ដើម្បីបន្ត</p>`;
-  h += `<h2>ការប្រលង</h2><div class="row wrap">` + m.exams.map(e =>
-    `<button class="chip ${s.exam === e.id ? 'on' : ''}" data-act="pickexam" data-id="${e.id}">${esc(e.name)}</button>`).join('') + `</div>`;
+  const asg = m.assignments.find(a => a.id === s.aid);
+  if (asg.parts.length > 1) {
+    h += `<h2>ផ្នែក</h2><div class="row wrap">` + asg.parts.map(p =>
+      `<button class="chip ${s.part === p ? 'on' : ''}" data-act="pickpart" data-p="${esc(p)}">${esc(p)}</button>`).join('') + `</div>`;
+    if (!s.part) return h;
+  }
+  h += `<h2>ការប្រលង</h2><div class="mgrid">` + m.exams.map(e =>
+    `<button class="chip ${s.exam === e.id ? 'on' : ''}" data-act="pickexam" data-id="${e.id}">${esc(e.name.replace(/^ខែ/, ''))}</button>`).join('') + `</div>`;
   if (!s.exam) return h;
   if (!s.data) return h + `<div class="spin">កំពុងផ្ទុក…</div>`;
   const d = s.data;
-  h += `<div class="card" style="margin-top:14px"><div class="row" style="justify-content:space-between"><b>${esc(d.subject)} · ${d.class}</b><span class="muted small">${esc(d.exam.name)} · ពេញ ${kh(d.exam.max)}</span></div>
+  h += `<div class="card" style="margin-top:14px"><div class="row" style="justify-content:space-between"><b>${esc(d.part)} · ${d.class}</b><span class="muted small">${esc(d.exam.name)} · ពេញ ${kh(d.exam.max)}</span></div>
     <div class="small muted" id="scstat" style="margin:4px 0 6px"></div>`;
   h += d.students.map(x => `<div class="srow"><span class="no">${kh(x.no)}</span><span class="nm">${esc(x.name)}</span>
     <input class="sc" type="text" inputmode="decimal" enterkeyhint="next" data-id="${x.id}" autocomplete="off"
@@ -335,10 +383,11 @@ function scoreStat() {
   $('#bar').innerHTML = `<div class="savebar"><div class="small muted">${n ? 'មិនទាន់រក្សាទុក ' + kh(n) + ' ចំណុច' : 'គ្មានការកែប្រែ'}</div>
     <button class="btn" data-act="savesc" ${n ? '' : 'disabled'}>💾 រក្សាទុកពិន្ទុ</button></div>`;
 }
+const scQuery = () => ({ aid: S.sc.aid, exam: S.sc.exam, ...(S.sc.part ? { part: S.sc.part } : {}) });
 async function loadScores() {
   const s = S.sc; if (!s.aid || !s.exam) return;
   s.data = null; s.vals = {}; render();
-  try { s.data = await api('GET', '/api/scores', { query: { aid: s.aid, exam: s.exam } }); } catch (e) { toast(e.message); }
+  try { s.data = await api('GET', '/api/scores', { query: scQuery() }); } catch (e) { toast(e.message); }
   render();
 }
 
@@ -356,7 +405,7 @@ function viewTT() {
   for (let p = 1; p <= 8; p++) {
     if (p === 1) h += `<tr class="sep"><td colspan="7">${SESS.am}</td></tr>`;
     if (p === 5) h += `<tr class="sep"><td colspan="7">${SESS.pm}</td></tr>`;
-    h += `<tr><td class="pc">${kh(p)}</td>` + W.map(w => {
+    h += `<tr><td class="pc">${kh(p)}<div style="font-size:9px">${kh(m.period_time[p].split('-')[0])}</div></td>` + W.map(w => {
       const c = (d.grid[w] || {})[p];
       let cell = '';
       if (c) cell = d.mode === 'teacher' ? esc(c) : (c.unresolved ? `<span class="bad">⚠️ ${esc(c.code.toUpperCase())}</span>` : esc(c.subject));
@@ -364,9 +413,7 @@ function viewTT() {
       return `<td class="${w === today ? 'today' : ''}"${na} ${c && d.mode === 'class' && c.teacher ? `title="${esc(c.teacher)}"` : ''}>${cell}</td>`;
     }).join('') + `</tr>`;
   }
-  h += `</table>`;
-  if (d.mode === 'class') h += `<p class="muted small">ចុចលើក្រឡាដើម្បីមើលឈ្មោះគ្រូ</p><div id="ttinfo" class="small"></div>`;
-  return h;
+  return h + `</table>`;
 }
 function allClasses() { return S.me.all_classes || []; }
 async function loadTT() {
@@ -382,44 +429,73 @@ async function loadTT() {
 function viewMore() {
   const m = S.me, r = S.more;
   if (r === 'report') return viewReport();
+  if (r === 'files') return viewFiles();
   if (r === 'tatt') return viewTAtt();
   if (r === 'admin') return viewAdmin();
   let h = `<h2>ផ្សេងៗ</h2><div class="card list" style="padding:2px 14px">
-    <div class="li" data-act="more" data-to="report"><span>📊 របាយការណ៍ថ្នាក់ប្រចាំខែ</span><span>›</span></div>`;
+    <div class="li" data-act="more" data-to="report"><span>📊 អវត្តមានថ្នាក់ប្រចាំខែ</span><span>›</span></div>
+    <div class="li" data-act="more" data-to="files"><span>📥 ទាញយករបាយការណ៍ (Excel / PDF)</span><span>›</span></div>`;
   if (m.is_admin) h += `
     <div class="li" data-act="more" data-to="tatt"><span>👩‍🏫 ចុះអវត្តមានគ្រូ</span><span>›</span></div>
-    <div class="li" data-act="more" data-to="admin"><span>⚙️ អ្នកគ្រប់គ្រង (លេខកូដ · ពិនិត្យទិន្នន័យ · ការប្រលង)</span><span>›</span></div>
-    <div class="li" data-act="export"><span>📥 ផ្ញើ Excel ប្រចាំខែ</span><span>›</span></div>`;
+    <div class="li" data-act="more" data-to="admin"><span>⚙️ អ្នកគ្រប់គ្រង (QR · លេខកូដគ្រូ · ពិនិត្យទិន្នន័យ)</span><span>›</span></div>`;
   return h + `</div>`;
 }
 const back = `<button class="chip" data-act="more" data-to="">‹ ត្រឡប់</button>`;
 
 function viewReport() {
   const r = S.rp, m = S.me;
-  let h = `<div class="row" style="margin-top:8px">${back}<h2 style="margin:0">📊 របាយការណ៍ថ្នាក់</h2></div><div class="row wrap" style="margin-top:10px">` +
+  let h = `<div class="row" style="margin-top:8px">${back}<h2 style="margin:0">📊 អវត្តមានថ្នាក់</h2></div><div class="row wrap" style="margin-top:10px">` +
     m.classes.map(c => `<button class="chip ${r.cls === c.name ? 'on' : ''}" data-act="rpcls" data-cls="${c.name}">${c.homeroom ? '⭐' : ''}${c.name}</button>`).join('') + `</div>`;
+  h += monthPicker(r.ym, 'rpym');
   if (!r.cls) return h;
   if (!r.data) return h + `<div class="spin">កំពុងផ្ទុក…</div>`;
-  const d = r.data, [y, mo] = d.ym.split('-');
-  h += `<div class="card"><b>ថ្នាក់ ${esc(d.class)} · ខែ${MONTHS[+mo]} ${kh(y)}</b><div class="muted small">ពេលដែលបានចុះឈ្មោះ ${kh(d.recorded_sessions)} ដង</div>`;
-  for (const s of ['am', 'pm']) {
-    const t = d.today[s]; if (!t) continue;
-    h += `<div class="small" style="margin-top:8px">${SESS[s]} ថ្ងៃនេះ៖ ${t.taken ? `✅${kh(t.summary.P)} ❌${kh(t.summary.A)} 🕒${kh(t.summary.L)} 📝${kh(t.summary.E)}` : '⏳ មិនទាន់ចុះអវត្តមាន'}</div>` +
-      t.absent.map(x => `<div class="small muted">&nbsp;&nbsp;${ICON[x.status]} ${esc(x.name)}</div>`).join('');
-  }
-  h += `</div><div class="card" style="padding:4px 12px"><div class="small muted" style="padding:8px 0">សិស្សមានអវត្តមាន/យឺត/ច្បាប់ក្នុងខែនេះ</div>`;
+  const d = r.data;
+  h += `<div class="card"><b>ថ្នាក់ ${esc(d.class)} · ${ymName(d.ym)}</b><div class="muted small">ម៉ោងដែលបានចុះអវត្តមាន ${kh(d.recorded_lessons)}</div>`;
+  if (d.ym === ym0()) h += `<div class="small" style="margin-top:8px"><b>ថ្ងៃនេះ៖</b> ${d.absent_today.length ? '' : 'គ្មានអវត្តមាន'}</div>` +
+    d.absent_today.map(x => `<div class="small muted">&nbsp;&nbsp;${ICON[x.status]} ${esc(x.name)} · ម៉ោង${kh(x.period)} ${esc(x.subject || '')}</div>`).join('');
+  h += dlButtons({ kind: 'class', class: d.class, ym: d.ym }, 'ផ្ញើទៅ Telegram របស់អ្នក') + `</div>`;
+  h += `<div class="card" style="padding:4px 12px"><div class="small muted" style="padding:8px 0">សិស្សមានអវត្តមាន/យឺត/ច្បាប់ (ចំនួនម៉ោង)</div>`;
   const rows = d.students.filter(s => s.A || s.L || s.E);
   h += rows.length ? rows.map(s => `<div class="srow"><span class="no">${kh(s.no)}</span><span class="nm">${esc(s.name)}</span><span class="small">❌${kh(s.A)} 🕒${kh(s.L)} 📝${kh(s.E)}</span></div>`).join('') : '<p class="muted">គ្មាន</p>';
   return h + `</div>`;
+}
+async function loadReport() {
+  const r = S.rp; if (!r.cls) return render();
+  r.data = null; render();
+  try { r.data = await api('GET', '/api/report/class', { query: { class: r.cls, ym: r.ym } }); } catch (e) { toast(e.message); }
+  render();
+}
+
+function viewFiles() {
+  const m = S.me, f = S.files;
+  let h = `<div class="row" style="margin-top:8px">${back}<h2 style="margin:0">📥 ទាញយករបាយការណ៍</h2></div>
+    <p class="muted small">ឯកសារនឹងផ្ញើទៅក្នុង Telegram chat របស់អ្នកជាមួយ bot</p>`;
+  const scoreClasses = m.is_admin ? allClasses() : (m.homeroom ? [m.homeroom] : []);
+  if (scoreClasses.length) {
+    if (!scoreClasses.includes(f.scls)) f.scls = m.homeroom || scoreClasses[0];
+    h += `<div class="card"><b>📝 តារាងពិន្ទុគ្រប់មុខវិជ្ជា (សន្លឹកតែមួយ)</b>`;
+    if (scoreClasses.length > 1) h += `<select id="fscls" style="margin-top:8px">${scoreClasses.map(c => `<option ${c === f.scls ? 'selected' : ''}>${c}</option>`).join('')}</select>`;
+    else h += `<div class="muted small">ថ្នាក់ ${esc(f.scls)}</div>`;
+    h += `<div class="mgrid" style="margin-top:8px">` + m.exams.map(e => `<button class="chip ${f.exam === e.id ? 'on' : ''}" data-act="fexam" data-id="${e.id}">${esc(e.name.replace(/^ខែ/, ''))}</button>`).join('') + `</div>`;
+    h += f.exam ? dlButtons({ kind: 'scores', class: f.scls, exam: f.exam }, 'មានសរុប មធ្យមភាគ និងចំណាត់ថ្នាក់') : `<p class="muted small">ជ្រើសការប្រលង</p>`;
+    h += `</div>`;
+  }
+  if (m.is_admin) {
+    h += `<div class="card"><b>📅 របាយការណ៍ប្រចាំថ្ងៃ</b><div class="muted small">អវត្តមានសិស្សតាមថ្នាក់ · គ្រូតាមម៉ោង</div>${dateNav(f.date, 'fday')}${dlButtons({ kind: 'daily', date: f.date })}</div>`;
+    h += `<div class="card"><b>🗓 របាយការណ៍ប្រចាំខែ (គ្រប់ថ្នាក់)</b>${monthPicker(f.ym, 'fym')}${dlButtons({ kind: 'monthly', ym: f.ym })}</div>`;
+  }
+  if (m.classes.length) {
+    if (!f.ccls) f.ccls = m.homeroom || m.classes[0].name;
+    h += `<div class="card"><b>📋 អវត្តមានថ្នាក់ប្រចាំខែ</b><select id="fccls" style="margin-top:8px">${m.classes.map(c => `<option ${c.name === f.ccls ? 'selected' : ''}>${c.name}</option>`).join('')}</select>
+      ${monthPicker(f.ym, 'fym')}${dlButtons({ kind: 'class', class: f.ccls, ym: f.ym })}</div>`;
+  }
+  return h;
 }
 
 function viewTAtt() {
   const t = S.ta;
   let h = `<div class="row" style="margin-top:8px">${back}<h2 style="margin:0">👩‍🏫 អវត្តមានគ្រូ</h2></div>
-  <div class="sw" style="margin:12px 0 8px">${['am','pm'].map(s => `<button class="chip ${t.session === s ? 'on' : ''}" data-act="tsess" data-s="${s}">${SESS[s]}</button>`).join('')}</div>
-  <div class="row"><button class="chip" data-act="tday" data-n="-1">◀︎ មុន</button>
-   <div class="grow" style="text-align:center"><b>${fdate(t.date)}</b><div class="muted small">${esc(S.me.weekdays[wdOf(t.date)] || 'អាទិត្យ')}</div></div>
-   <button class="chip" data-act="tday" data-n="1" ${t.date >= S.me.today ? 'disabled style="opacity:.4"' : ''}>បន្ទាប់ ▶︎</button></div>`;
+  <div class="sw" style="margin:12px 0 8px">${['am','pm'].map(s => `<button class="chip ${t.session === s ? 'on' : ''}" data-act="tsess" data-s="${s}">${SESS[s]}</button>`).join('')}</div>` + dateNav(t.date, 'tday');
   if (!t.data) return h + `<div class="spin">កំពុងផ្ទុក…</div>`;
   const d = t.data;
   if (!d.has_lessons) return h + `<div class="card muted">គ្មានម៉ោងសិក្សាក្នុងពេលនេះទេ។</div>`;
@@ -449,18 +525,26 @@ function viewAdmin() {
   const a = S.admin;
   let h = `<div class="row" style="margin-top:8px">${back}<h2 style="margin:0">⚙️ អ្នកគ្រប់គ្រង</h2></div>`;
   if (!a) return h + `<div class="spin">កំពុងផ្ទុក…</div>`;
-  h += `<div class="card"><b>➕ ការប្រលងថ្មី</b><div class="row" style="margin-top:8px"><input type="text" id="exname" placeholder="ឈ្មោះ ឧ. ប្រចាំខែ ៥"><input type="number" id="exmax" value="100" style="width:90px"><button class="btn" data-act="addexam">បន្ថែម</button></div></div>`;
+  if (S.qr) {
+    const q = S.qr;
+    return h + `<div class="card" style="text-align:center"><b style="font-size:17px">${esc(q.name)}</b>
+      <div class="qr">${q.svg}</div><div>លេខកូដ៖ <code style="font-size:20px;letter-spacing:2px">${esc(q.code)}</code></div>
+      <p class="muted small">ឲ្យគ្រូស្កេន QR នេះដោយកាមេរ៉ាទូរស័ព្ទ → បើក Telegram → ចុច Start → ភ្ជាប់គណនីដោយស្វ័យប្រវត្តិ។<br>ឬបើក Mini App ហើយវាយលេខកូដ ៦ខ្ទង់។</p>
+      <button class="btn block" data-act="qrclose">រួចរាល់</button></div>`;
+  }
+  const waiting = a.teachers.filter(t => !t.linked).length;
+  h += `<div class="card"><b>🔑 ភ្ជាប់គណនីគ្រូ</b><div class="muted small" style="margin:4px 0 8px">នៅសល់ ${kh(waiting)} នាក់មិនទាន់ភ្ជាប់ · ចុច QR ដើម្បីបង្ហាញឲ្យគ្រូស្កេន</div>
+    <button class="btn block" data-act="dl" data-q='${esc(JSON.stringify({ kind: 'qr' }))}'>📄 PDF កាត QR គ្រូទាំងអស់ (សម្រាប់បោះពុម្ព)</button></div>`;
+  h += `<div class="card" style="padding:4px 14px">` + a.teachers.map(t =>
+    `<div class="srow"><span class="nm">${esc(t.name)}</span>${
+      t.linked ? `<span class="ok small">✅ ភ្ជាប់រួច</span><button class="chip" data-act="unlink" data-id="${t.id}">ផ្តាច់</button>`
+               : `<code style="font-size:14px;letter-spacing:1px">${esc(t.code)}</code><button class="chip" data-act="qr" data-id="${t.id}">QR</button>`}</div>`).join('') + `</div>`;
   const iss = a.issues;
   h += `<div class="card"><b>⚠️ ទិន្នន័យត្រូវពិនិត្យក្នុង Excel</b>
-   <div class="small muted" style="margin:6px 0">កាលវិភាគមានកូដរកមិនឃើញគ្រូ ${kh(iss.unresolved.length)} ក្រឡា៖</div><div class="small">${
+   <div class="small muted" style="margin:6px 0">កាលវិភាគមានកូដរកមិនឃើញគ្រូ ${kh(iss.unresolved.length)} ក្រឡា (មានតែគ្រូបន្ទុកថ្នាក់ ឬអ្នកគ្រប់គ្រងអាចចុះអវត្តមានម៉ោងទាំងនេះ)៖</div><div class="small">${
     iss.unresolved.length ? iss.unresolved.map(u => `${u.class_name} ${esc(S.me.weekdays[u.weekday])} ម៉ោង${kh(u.period)} <b>${esc(u.code.toUpperCase())}</b>`).join(' · ') : 'គ្មាន'}</div>
-   <div class="small muted" style="margin:10px 0 6px">គូ គ្រូ·ថ្នាក់ ដែលមានក្នុងកាលវិភាគ តែមិនមានក្នុងបំណែងចែកភារកិច្ច (${kh(iss.extra.length)})៖</div><div class="small">${
-    iss.extra.length ? iss.extra.map(x => `${x.class_name} ${esc(x.code.toUpperCase())} (${esc(x.teacher)})`).join(' · ') : 'គ្មាន'}</div>
-   <div class="small muted" style="margin:10px 0 6px">គូ គ្រូ·ថ្នាក់ ដែលមានក្នុងបំណែងចែកភារកិច្ច តែមិនមានក្នុងកាលវិភាគ (${kh(iss.unscheduled.length)})៖</div><div class="small">${
-    iss.unscheduled.length ? iss.unscheduled.map(x => `${x.class_name} ${esc(x.code.toUpperCase())} (${esc(x.teacher)})`).join(' · ') : 'គ្មាន'}</div></div>`;
-  h += `<div class="card" style="padding:4px 14px"><b style="display:block;padding:10px 0">🔑 គ្រូ និងលេខកូដភ្ជាប់គណនី</b>` + a.teachers.map(t =>
-    `<div class="srow"><span class="no">${kh(t.id)}</span><span class="nm">${esc(t.name)}</span>${
-      t.linked ? `<span class="ok small">✅ ភ្ជាប់រួច</span><button class="chip" data-act="unlink" data-id="${t.id}">ផ្តាច់</button>` : `<code style="font-size:15px;letter-spacing:1px">${esc(t.code)}</code>`}</div>`).join('') + `</div>`;
+   <div class="small muted" style="margin:10px 0 6px">គូ គ្រូ·ថ្នាក់ ក្នុងកាលវិភាគ តែមិនមានក្នុងបំណែងចែកភារកិច្ច (${kh(iss.extra.length)})៖</div><div class="small">${
+    iss.extra.length ? iss.extra.map(x => `${x.class_name} ${esc(x.code.toUpperCase())} (${esc(x.teacher)})`).join(' · ') : 'គ្មាន'}</div></div>`;
   return h;
 }
 
@@ -474,29 +558,31 @@ function afterRender() {
 }
 
 /* ---------- events ---------- */
+function openTab(tab) {
+  S.tab = tab; S.more = null; S.qr = null;
+  render();
+  if (S.tab === 'att' && !S.att.lessons) loadLessons();
+  if (S.tab === 'tt' && !S.tt.data) { if (S.me.teacher) { S.tt.mode = 'me'; } else { S.tt.mode = 'cls'; S.tt.cls = allClasses()[0]; } loadTT(); }
+}
 document.addEventListener('click', async ev => {
   const tabBtn = ev.target.closest('[data-tab]');
-  if (tabBtn) {
-    S.tab = tabBtn.dataset.tab; if (S.tab !== 'more') S.more = null;
-    render();
-    if (S.tab === 'tt' && !S.tt.data) { if (S.me.teacher) { S.tt.mode = 'me'; } else { S.tt.mode = 'cls'; S.tt.cls = allClasses()[0]; } loadTT(); }
-    return;
-  }
-  const el = ev.target.closest('[data-act]'); if (!el) return;
+  if (tabBtn) return openTab(tabBtn.dataset.tab);
+  const el = ev.target.closest('[data-act]'); if (!el || el.disabled) return;
   const act = el.dataset.act, a = S.att;
   try {
     if (act === 'link') {
       const code = $('#linkcode').value.trim();
       try { await api('POST', '/api/link', { body: { code } }); S.me = await api('GET', '/api/me'); render(); toast('ភ្ជាប់ជោគជ័យ'); }
       catch (e) { $('#linkerr').textContent = e.message; }
-    } else if (act === 'goatt') {
-      S.tab = 'att'; a.cls = el.dataset.cls; a.session = el.dataset.s; a.date = S.me.today; loadAtt();
-    } else if (act === 'pickcls') {
-      a.cls = el.dataset.cls; a.session = a.session || nowSession(); loadAtt();
-    } else if (act === 'picksess') { a.session = el.dataset.s; loadAtt(); }
+    } else if (act === 'homelesson') {
+      const l = S.me.my_day[+el.dataset.i];
+      S.tab = 'att'; a.date = S.me.today; a.cls = null; a.lessons = S.me.my_day; a.sel = l; loadAtt();
+    } else if (act === 'pickcls') { a.cls = el.dataset.cls || null; loadLessons(); }
+    else if (act === 'picklesson') { a.sel = a.lessons[+el.dataset.i]; loadAtt(); }
+    else if (act === 'unsel') { a.sel = null; a.data = null; a.dirty = {}; render(); }
     else if (act === 'day') {
       const nd = addDays(a.date, +el.dataset.n); if (nd > S.me.today) return;
-      a.date = nd; loadAtt();
+      a.date = nd; loadLessons();
     } else if (act === 'mark') {
       const id = +el.dataset.id, s = el.dataset.s, cur = a.data.students.find(x => x.id === id);
       if (cur.status === s) delete a.dirty[id]; else a.dirty[id] = s;
@@ -510,12 +596,13 @@ document.addEventListener('click', async ev => {
     } else if (act === 'saveatt') {
       el.disabled = true;
       try {
-        const r = await api('POST', '/api/att/students', { body: { class: a.cls, session: a.session, date: a.date, marks: a.dirty, finish: true } });
+        const r = await api('POST', '/api/att/students', { body: { class: a.sel.class, periods: a.sel.periods, date: a.date, marks: a.dirty, finish: true } });
         toast(`បានរក្សាទុក ✅${kh(r.summary.P)} ❌${kh(r.summary.A)} 🕒${kh(r.summary.L)} 📝${kh(r.summary.E)}`);
         try { TG && TG.HapticFeedback.notificationOccurred('success'); } catch (e) {}
-        S.me = await api('GET', '/api/me'); await loadAtt();
+        a.sel.taken = true; S.me = await api('GET', '/api/me'); await loadAtt();
       } catch (e) { toast(e.message); el.disabled = false; }
-    } else if (act === 'pickasg') { S.sc.aid = +el.dataset.id; S.sc.exam = null; S.sc.data = null; S.sc.vals = {}; render(); }
+    } else if (act === 'pickasg') { Object.assign(S.sc, { aid: +el.dataset.id, part: null, exam: null, data: null, vals: {} }); const asg = S.me.assignments.find(x => x.id === S.sc.aid); if (asg.parts.length === 1) S.sc.part = null; render(); }
+    else if (act === 'pickpart') { S.sc.part = el.dataset.p; if (S.sc.exam) loadScores(); else render(); }
     else if (act === 'pickexam') { S.sc.exam = +el.dataset.id; loadScores(); }
     else if (act === 'savesc') {
       el.disabled = true;
@@ -523,17 +610,28 @@ document.addEventListener('click', async ev => {
       if (bad) { toast('មានពិន្ទុមិនត្រឹមត្រូវ (0–' + S.sc.data.exam.max + ')'); el.disabled = false; return; }
       try {
         const scores = {}; for (const [id, v] of Object.entries(S.sc.vals)) scores[id] = v === '' ? null : num(v);
-        const r = await api('POST', '/api/scores', { body: { aid: S.sc.aid, exam: S.sc.exam, scores } });
+        const r = await api('POST', '/api/scores', { body: { ...scQuery(), scores } });
         toast(`បានរក្សាទុក ${kh(r.saved)} ពិន្ទុ ✅`); await loadScores();
       } catch (e) { toast(e.message); el.disabled = false; }
     } else if (act === 'ttme') { S.tt.mode = 'me'; loadTT(); }
     else if (act === 'more') {
-      S.more = el.dataset.to || null; S.tab = 'more'; $('#bar').innerHTML = '';
+      S.more = el.dataset.to || null; S.tab = 'more'; S.qr = null; $('#bar').innerHTML = '';
       if (S.more === 'tatt') { loadTAtt(); } else if (S.more === 'admin') { S.admin = null; render(); S.admin = await api('GET', '/api/admin'); render(); } else render();
-    } else if (act === 'rpcls') {
-      S.rp.cls = el.dataset.cls; S.rp.data = null; render();
-      S.rp.data = await api('GET', '/api/report/class', { query: { class: S.rp.cls } }); render();
-    } else if (act === 'tsess') { S.ta.session = el.dataset.s; loadTAtt(); }
+    } else if (act === 'rpcls') { S.rp.cls = el.dataset.cls; loadReport(); }
+    else if (act === 'rpym') { S.rp.ym = el.dataset.ym > ym0() ? ym0() : el.dataset.ym; loadReport(); }
+    else if (act === 'fym') { S.files.ym = el.dataset.ym > ym0() ? ym0() : el.dataset.ym; render(); }
+    else if (act === 'fexam') { S.files.exam = +el.dataset.id; render(); }
+    else if (act === 'fday') { const nd = addDays(S.files.date, +el.dataset.n); if (nd > S.me.today) return; S.files.date = nd; render(); }
+    else if (act === 'dl') {
+      const q = JSON.parse(el.dataset.q); el.disabled = true; toast('កំពុងរៀបចំឯកសារ…');
+      try {
+        const r = await api('GET', '/api/report/file', { query: { ...q, send: '1' } });
+        if (r instanceof Blob) { const u = URL.createObjectURL(r); const l = document.createElement('a'); l.href = u; l.download = 'report.' + (q.fmt || 'pdf'); l.click(); }
+        else toast('✅ បានផ្ញើឯកសារទៅ Telegram របស់អ្នក');
+      } finally { el.disabled = false; }
+    } else if (act === 'qr') { S.qr = await api('GET', '/api/admin/qr', { query: { id: el.dataset.id } }); render(); }
+    else if (act === 'qrclose') { S.qr = null; S.admin = await api('GET', '/api/admin'); render(); }
+    else if (act === 'tsess') { S.ta.session = el.dataset.s; loadTAtt(); }
     else if (act === 'tday') { const nd = addDays(S.ta.date, +el.dataset.n); if (nd > S.me.today) return; S.ta.date = nd; loadTAtt(); }
     else if (act === 'tmark') {
       const id = +el.dataset.id, s = el.dataset.s, cur = S.ta.data.teachers.find(x => x.id === id);
@@ -545,14 +643,6 @@ document.addEventListener('click', async ev => {
       el.disabled = true;
       try { await api('POST', '/api/att/teachers', { body: { session: S.ta.session, date: S.ta.date, marks: S.ta.dirty, finish: true } });
         toast('បានរក្សាទុកអវត្តមានគ្រូ ✅'); await loadTAtt(); } catch (e) { toast(e.message); el.disabled = false; }
-    } else if (act === 'export') {
-      toast('កំពុងរៀបចំ…');
-      const r = await api('GET', '/api/export', { query: { send: '1' } });
-      if (r instanceof Blob) { const u = URL.createObjectURL(r); const l = document.createElement('a'); l.href = u; l.download = 'attendance_scores.xlsx'; l.click(); }
-      else toast('បានផ្ញើ Excel ទៅ Telegram របស់អ្នក 📥');
-    } else if (act === 'addexam') {
-      await api('POST', '/api/admin/exam', { body: { name: $('#exname').value, max: $('#exmax').value } });
-      S.me = await api('GET', '/api/me'); toast('បានបន្ថែមការប្រលង ✅'); $('#exname').value = '';
     } else if (act === 'unlink') {
       if (!confirm('ផ្តាច់គណនីគ្រូនេះ?')) return;
       await api('POST', '/api/admin/unlink', { body: { id: +el.dataset.id } }); S.admin = await api('GET', '/api/admin'); render();
@@ -574,6 +664,8 @@ document.addEventListener('input', ev => {
 document.addEventListener('change', ev => {
   const t = ev.target;
   if (t.id === 'ttcls' && t.value) { S.tt.mode = 'cls'; S.tt.cls = t.value; loadTT(); }
+  else if (t.id === 'fscls') { S.files.scls = t.value; render(); }
+  else if (t.id === 'fccls') { S.files.ccls = t.value; render(); }
   else if (t.dataset && t.dataset.act === 'tall') { S.ta.all = t.checked; loadTAtt(); }
 });
 document.addEventListener('keydown', ev => {

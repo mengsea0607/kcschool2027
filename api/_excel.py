@@ -30,10 +30,28 @@ SUBJECT_NAMES = {
     "G": "ភូមិវិទ្យា",
     "E": "អង់គ្លេស",
     "EC": "សេដ្ឋកិច្ច",
-    "Ed": "អប់រំកាយ",
+    "Ed": "កីឡា",
     "Lap": "កុំព្យូទ័រ",
     "Ag": "កសិកម្ម",
+    "S": "សីលធម៌-ពលរដ្ឋ",
+    "HE": "គេហវិទ្យា",
+    "I": "អប់រំសុខភាព",
 }
+
+# Columns of the homeroom score sheet, in this order. A teaching subject is scored in one
+# or more of these columns (Khmer has three). Subjects not listed here (e.g. economics)
+# are appended after them.
+SCORE_SUBJECTS = [
+    "អក្សរសាស្ត្រខ្មែរ", "តែងសេចក្ដី", "សរសេរតាមអាន", "សីលធម៌-ពលរដ្ឋ", "ប្រវត្តិវិទ្យា",
+    "ភូមិវិទ្យា", "គណិតវិទ្យា", "រូបវិទ្យា", "គីមីវិទ្យា", "ជីវវិទ្យា", "ផែនដីវិទ្យា",
+    "អង់គ្លេស", "កុំព្យូទ័រ", "គេហវិទ្យា", "កសិកម្ម", "កីឡា", "អប់រំសុខភាព",
+]
+SCORE_PARTS = {"ខ្មែរ": ["អក្សរសាស្ត្រខ្មែរ", "តែងសេចក្ដី", "សរសេរតាមអាន"]}
+
+
+def score_parts(subject):
+    """Score columns a teaching subject fills: 'ខ្មែរ' -> 3 columns, others -> itself."""
+    return SCORE_PARTS.get(subject, [subject])
 
 CLASS_RE = re.compile(r"^(\d{1,2})([A-Za-z]+)$")
 

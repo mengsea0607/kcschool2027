@@ -63,44 +63,94 @@ def test_link(app):
     assert call(app, 998, "POST", "/api/link", body={"code": t["link_code"]}).status == 409
 
 
-def test_student_attendance(app):
-    d = recent_workday(2).isoformat()          # a Tuesday: both sessions have lessons
-    r = call(app, 100, "GET", "/api/att/students", {"class": "7A", "date": d, "session": "am"})
+def lesson_of(app, cls, weekday, teacher=None):
+    """First timetable period of cls on weekday (optionally taught by teacher name)."""
+    sql = ("SELECT s.period, s.teacher_id FROM schedule s LEFT JOIN teachers t ON t.id=s.teacher_id "
+           "WHERE s.class_name=? AND s.weekday=?")
+    args = [cls, weekday]
+    if teacher:
+        sql += " AND t.name=?"
+        args.append(teacher)
+    r = app.db.q1(sql + " ORDER BY s.period", args)
+    return r["period"] if r else None
+
+
+def test_student_attendance_per_lesson(app):
+    day = recent_workday(2)                    # a Tuesday
+    d = day.isoformat()
+    p = lesson_of(app, "7A", 2)
+    q = {"class": "7A", "date": d, "periods": str(p)}
+    r = call(app, 100, "GET", "/api/att/students", q)            # 100 = homeroom teacher of 7A
     assert r.status == 200 and len(r.body["students"]) == 31 and r.body["editable"]
+    assert r.body["subject"] and r.body["time"] == api.PERIOD_TIME[p]
     ids = [s["id"] for s in r.body["students"]]
     post = lambda **k: call(app, 100, "POST", "/api/att/students",
-                            body={"class": "7A", "date": d, "session": "am", **k})
+                            body={"class": "7A", "date": d, "periods": [p], **k})
     assert post(marks={str(ids[0]): "A", str(ids[1]): "L"}).status == 200
     assert post(marks={str(ids[0]): "Z"}).status == 400                 # bad status
     other = app.db.students("7B")[0]["id"]
     assert post(marks={str(other): "A"}).status == 400                  # student of another class
     res = post(marks={}, finish=True)
     assert res.body["summary"] == {"P": 29, "A": 1, "L": 1, "E": 0}
-    again = call(app, 100, "GET", "/api/att/students", {"class": "7A", "date": d, "session": "am"})
-    assert again.body["taken"] and again.body["students"][0]["status"] == "A"
-    # sessions are independent
-    pm = call(app, 100, "GET", "/api/att/students", {"class": "7A", "date": d, "session": "pm"})
-    assert not pm.body["taken"] and all(s["status"] is None for s in pm.body["students"])
+    again = call(app, 100, "GET", "/api/att/students", q).body
+    assert again["taken"] and again["students"][0]["status"] == "A"
+    # each period is separate
+    p2 = next(x for x in range(1, 9) if x != p and app.db.lesson("7A", 2, x))
+    other_p = call(app, 100, "GET", "/api/att/students", {**q, "periods": str(p2)}).body
+    assert not other_p["taken"] and all(s["status"] is None for s in other_p["students"])
+    # record keeps subject + teacher of the timetable
+    rec = app.db.absences(d, d, cls="7A")
+    les = app.db.lesson("7A", 2, p)
+    assert rec[0]["subject"] == les["subject"] and rec[0]["period"] == p
     # permissions / limits
-    assert call(app, 100, "GET", "/api/att/students", {"class": "12A", "date": d, "session": "am"}).status == 403
+    assert call(app, 100, "GET", "/api/att/students", {**q, "class": "12A"}).status == 403
     fut = (api.today() + dt.timedelta(days=1)).isoformat()
     assert post(date=fut, marks={}).status == 400
-    old = (recent_workday(2) - dt.timedelta(days=14)).isoformat()
+    old = (day - dt.timedelta(days=14)).isoformat()
     assert post(date=old, marks={}).status == 403                       # teacher edit window
     admin = call(app, 200, "POST", "/api/att/students",
-                 body={"class": "7A", "date": old, "session": "am", "marks": {str(ids[2]): "E"}})
+                 body={"class": "7A", "date": old, "periods": [p], "marks": {str(ids[2]): "E"}})
     assert admin.status == 200                                          # admin may backfill
+    assert post(periods=[9], marks={}).status == 400
 
 
 def test_saturday_afternoon_has_no_lessons(app):
     sat = recent_workday(6).isoformat()
-    r = call(app, 200, "GET", "/api/att/students", {"class": "7A", "date": sat, "session": "pm"})
+    r = call(app, 200, "GET", "/api/att/students", {"class": "7A", "date": sat, "periods": "6"})
     assert r.body["has_lessons"] is False and r.body["editable"] is False
     r = call(app, 200, "POST", "/api/att/students",
-             body={"class": "7A", "date": sat, "session": "pm", "marks": {}})
+             body={"class": "7A", "date": sat, "periods": [6], "marks": {}})
     assert r.status == 400
-    am = call(app, 200, "GET", "/api/att/students", {"class": "7A", "date": sat, "session": "am"})
-    assert am.body["has_lessons"] is True
+    les = call(app, 200, "GET", "/api/att/lessons", {"class": "7A", "date": sat}).body["lessons"]
+    assert les and all(max(x["periods"]) <= 4 for x in les)
+
+
+def test_lessons_list(app):
+    d = recent_workday(2).isoformat()
+    mine = call(app, 300, "GET", "/api/att/lessons", {"date": d}).body["lessons"]
+    assert mine and all(x["can_mark"] for x in mine)
+    tid = app.teachers["ណុប ដេត"]["id"]
+    own = {(r["class_name"], r["period"]) for r in app.db.teacher_lessons(tid, 2)}
+    listed = {(x["class"], p) for x in mine for p in x["periods"]}
+    assert own <= listed                                      # all own lessons, homeroom extra
+    assert all(c == "12C" for c, p in listed - own)
+    # consecutive periods of the same subject are one block, with a time range
+    blk = next((x for x in mine if len(x["periods"]) > 1), None)
+    if blk:
+        assert blk["time"].startswith(api.PERIOD_TIME[blk["periods"][0]].split("-")[0])
+    # a class he teaches, viewed by class: other teachers' lessons can't be marked
+    cls = next(c for c, p in own if c != "12C")
+    by_class = call(app, 300, "GET", "/api/att/lessons", {"date": d, "class": cls}).body["lessons"]
+    assert any(not x["can_mark"] for x in by_class) and any(x["can_mark"] for x in by_class)
+    assert call(app, 100, "GET", "/api/att/lessons", {"date": d, "class": "12A"}).status == 403
+
+
+def test_overview_counts_lessons(app):
+    d = api.today()
+    if d.isoweekday() == 7:
+        return
+    ov = call(app, 200, "GET", "/api/report/overview").body["sessions"]
+    assert ov["am"]["lessons"] > 0 and ov["am"]["taken"] == 0 and ov["am"]["pending"]
 
 
 def test_teacher_attendance(app):
@@ -122,14 +172,32 @@ def test_teacher_attendance(app):
     assert r["teachers"] == [] and not r["has_lessons"]
 
 
-def test_scores(app):
+def test_exams_and_subjects(app):
+    names = [e["name"] for e in app.db.exams()]
+    assert names[:12] == [f"ខែ{m}" for m in api.MONTHS[1:]] and names[12:14] == ["ឆមាសទី១", "ឆមាសទី២"]
+    subj = {r["subject"] for r in app.db.q("SELECT DISTINCT subject FROM schedule")}
+    assert {"សីលធម៌-ពលរដ្ឋ", "គេហវិទ្យា", "អប់រំសុខភាព", "កីឡា"} <= subj
+
+
+def test_migration_from_old_data(app):
+    db = app.db
+    db.q("UPDATE schedule SET subject='HE.4' WHERE code LIKE 'he%' RETURNING 1")
+    db.q("INSERT INTO exams(name, max_score) VALUES('ប្រចាំខែ ១', 100) RETURNING id")
+    db.q("UPDATE meta SET value='1' WHERE key='version' RETURNING 1")
+    db2 = type(db)(db.url)                       # cold start runs the migration
+    assert not db2.q("SELECT 1 FROM schedule WHERE subject='HE.4'")
+    assert "ប្រចាំខែ ១" not in [e["name"] for e in db2.exams()]
+
+
+def test_scores_with_khmer_parts(app):
     me = call(app, 300, "GET", "/api/me").body
     a = next(x for x in me["assignments"] if x["class"] == "12C")
+    assert a["parts"] == [a["subject"]]
     ex = me["exams"][0]
     g = call(app, 300, "GET", "/api/scores", {"aid": a["id"], "exam": ex["id"]})
-    assert g.status == 200 and len(g.body["students"]) == 42
+    assert g.status == 200 and len(g.body["students"]) == 42 and g.body["part"] == a["subject"]
     s0, s1 = g.body["students"][0]["id"], g.body["students"][1]["id"]
-    body = lambda sc: {"aid": a["id"], "exam": ex["id"], "scores": sc}
+    body = lambda sc, **k: {"aid": a["id"], "exam": ex["id"], "scores": sc, **k}
     assert call(app, 300, "POST", "/api/scores", body=body({str(s0): 87.5, str(s1): ""})).body["saved"] == 1
     assert call(app, 300, "POST", "/api/scores", body=body({str(s0): 101})).status == 400
     assert call(app, 300, "POST", "/api/scores", body=body({str(s0): "abc"})).status == 400
@@ -137,24 +205,148 @@ def test_scores(app):
     assert call(app, 300, "POST", "/api/scores", body=body({str(other_class): 5})).status == 400
     assert call(app, 100, "GET", "/api/scores", {"aid": a["id"], "exam": ex["id"]}).status == 403
     assert call(app, 300, "GET", "/api/scores", {"aid": a["id"], "exam": ex["id"]}).body["students"][0]["score"] == 87.5
+    # a Khmer teacher scores three parts
+    kt = app.db.q1("SELECT t.name, a.id, a.class_name FROM assignments a JOIN teachers t "
+                   "ON t.id=a.teacher_id WHERE a.subject='ខ្មែរ' ORDER BY a.id")
+    t = app.teachers[kt["name"]]
+    if not t["tg_id"]:
+        app.db.link_teacher(t["link_code"], 400)
+    uid = app.db.teacher(t["id"])["tg_id"]
+    kme = call(app, uid, "GET", "/api/me").body
+    ka = next(x for x in kme["assignments"] if x["id"] == kt["id"])
+    assert ka["parts"] == ["អក្សរសាស្ត្រខ្មែរ", "តែងសេចក្ដី", "សរសេរតាមអាន"]
+    assert call(app, uid, "GET", "/api/scores", {"aid": ka["id"], "exam": ex["id"]}).status == 400
+    sid = app.db.students(kt["class_name"])[0]["id"]
+    for part, v in zip(ka["parts"], (8, 7, 9)):
+        r = call(app, uid, "POST", "/api/scores", body={"aid": ka["id"], "exam": ex["id"],
+                                                         "part": part, "scores": {str(sid): v}})
+        assert r.status == 200
+    assert call(app, uid, "POST", "/api/scores", body={"aid": ka["id"], "exam": ex["id"],
+                                                        "part": "គណិតវិទ្យា", "scores": {}}).status == 400
+    cols, data = app.db.score_sheet(kt["class_name"], ex["id"])
+    assert cols[:3] == ka["parts"] and data[0][1] == {"អក្សរសាស្ត្រខ្មែរ": 8, "តែងសេចក្ដី": 7, "សរសេរតាមអាន": 9}
 
 
-def test_schedule_reports_export_admin(app):
+def test_schedule_and_admin(app):
     s = call(app, 100, "GET", "/api/schedule", {"class": "7A"}).body
     assert len(s["grid"]) == 6 and set(s["grid"][1]) <= set(range(1, 9)) and len(s["grid"][6]) <= 4
     me = call(app, 100, "GET", "/api/schedule", {"me": "1"}).body
     assert me["mode"] == "teacher" and me["grid"]
     assert call(app, 100, "GET", "/api/schedule", {"class": "ZZ"}).status == 404
-    assert call(app, 100, "GET", "/api/report/class", {"class": "7A"}).status == 200
+    rc = call(app, 100, "GET", "/api/report/class", {"class": "7A", "ym": "2026-01"})
+    assert rc.status == 200 and rc.body["can_scores"] and rc.body["ym"] == "2026-01"
+    assert call(app, 100, "GET", "/api/report/class", {"class": "7A", "ym": "2026-13"}).status == 400
     assert call(app, 100, "GET", "/api/report/overview").status == 403
-    ov = call(app, 200, "GET", "/api/report/overview").body
-    assert set(ov["sessions"]) == {"am", "pm"}
-    ex = call(app, 200, "GET", "/api/export")
-    wb = openpyxl.load_workbook(io.BytesIO(ex.body))
-    assert "ពិន្ទុ" in wb.sheetnames and ex.filename.endswith(".xlsx")
-    assert call(app, 100, "GET", "/api/export").status == 403
     adm = call(app, 200, "GET", "/api/admin").body
     assert len(adm["teachers"]) == 41 and len(adm["issues"]["unresolved"]) == 14
-    assert any(x["code"] == "k7" and x["class_name"] == "7C" for x in adm["issues"]["unscheduled"])
     assert call(app, 200, "POST", "/api/admin/exam", body={"name": "ប្រចាំខែ ៥", "max": 50}).status == 200
     assert call(app, 200, "POST", "/api/admin/exam", body={"name": "", "max": 50}).status == 400
+
+
+def test_report_files(app):
+    d = recent_workday(2)
+    p = lesson_of(app, "7A", 2)
+    sid = app.db.students("7A")[0]["id"]
+    call(app, 100, "POST", "/api/att/students",
+         body={"class": "7A", "date": d.isoformat(), "periods": [p], "marks": {str(sid): "A"}, "finish": True})
+    ym = d.strftime("%Y-%m")
+    ex = app.db.exams()[12]
+    cases = [({"kind": "daily", "date": d.isoformat()}, 200, 300),
+             ({"kind": "monthly", "ym": ym}, 111, 300),
+             ({"kind": "class", "class": "7A", "ym": ym}, 100, 300),
+             ({"kind": "scores", "class": "7A", "exam": ex["id"]}, 100, 300)]
+    for q, ok_user, denied in cases:
+        for fmt in ("xlsx", "pdf"):
+            r = call(app, ok_user, "GET", "/api/report/file", {**q, "fmt": fmt})
+            assert r.status == 200 and r.filename.endswith("." + fmt), (q, fmt, r.body)
+            if fmt == "pdf":
+                assert r.body[:4] == b"%PDF"
+            else:
+                wb = openpyxl.load_workbook(io.BytesIO(r.body))
+                assert wb.sheetnames
+        if denied:
+            assert call(app, denied, "GET", "/api/report/file", {**q, "fmt": "xlsx"}).status == 403, q
+    daily = openpyxl.load_workbook(io.BytesIO(call(app, 200, "GET", "/api/report/file",
+                                                   {"kind": "daily", "date": d.isoformat()}).body))
+    detail = [list(r) for r in daily.worksheets[1].iter_rows(min_row=5, values_only=True)]
+    assert any(r[0] == "7A" and r[3] == p and r[-1] == "អវត្តមាន" for r in detail)
+    sheet = openpyxl.load_workbook(io.BytesIO(call(app, 100, "GET", "/api/report/file",
+                                                   {"kind": "scores", "class": "7A", "exam": ex["id"]}).body))
+    head = [c.value for c in sheet.worksheets[0][4]]
+    assert head[3:20] == api.ie.SCORE_SUBJECTS and head[-3:] == ["សរុប", "មធ្យមភាគ", "ចំណាត់ថ្នាក់"]
+    assert call(app, 100, "GET", "/api/report/file", {"kind": "scores", "class": "7B", "exam": ex["id"]}).status == 403
+
+
+def test_qr_login(app):
+    app.start_link = lambda code: f"https://t.me/school_bot?start={code}"
+    t = app.teachers["សាម សេង"]
+    r = call(app, 200, "GET", "/api/admin/qr", {"id": t["id"]})
+    assert r.status == 200 and r.body["link"].endswith(t["link_code"]) and r.body["svg"].startswith("<svg")
+    assert call(app, 100, "GET", "/api/admin/qr", {"id": t["id"]}).status == 403
+    linked = app.teachers["កន ដាវី"]
+    assert call(app, 200, "GET", "/api/admin/qr", {"id": linked["id"]}).status == 409
+    pdf = call(app, 200, "GET", "/api/report/file", {"kind": "qr"})
+    assert pdf.status == 200 and pdf.body[:4] == b"%PDF"
+
+
+class FakeTG:
+    def __init__(self, monkeypatch):
+        import _tg
+        self.sent = []
+        monkeypatch.setattr(_tg, "call", lambda tok, method, **p: self.sent.append((method, p)) or True)
+
+    def last(self, method="sendMessage"):
+        return next(p for m, p in reversed(self.sent) if m == method)
+
+
+def test_bot_teacher_qr_link(app, monkeypatch):
+    import _bot
+    tg = FakeTG(monkeypatch)
+    t = app.teachers["សាម សេង"]
+    upd = lambda text, uid=555: {"message": {"chat": {"id": uid, "type": "private"}, "from": {"id": uid},
+                                             "text": text}}
+    _bot.handle(app, upd(f"/start {t['link_code']}"), "https://x.vercel.app", api.today())
+    assert "សាម សេង" in tg.last()["text"] and app.db.teacher_by_tg(555)["name"] == "សាម សេង"
+    _bot.handle(app, upd(f"/start {t['link_code']}", 556), "https://x.vercel.app", api.today())
+    assert "⚠️" in tg.last()["text"]
+    _bot.handle(app, upd("/start 000000", 557), "https://x.vercel.app", api.today())
+    assert "❌" in tg.last()["text"]
+    _bot.handle(app, upd("/start", 558), "https://x.vercel.app", api.today())
+    assert tg.last()["reply_markup"]["inline_keyboard"][0][0]["web_app"]["url"] == "https://x.vercel.app"
+
+
+def test_bot_parent_search(app, monkeypatch):
+    import _bot
+    tg = FakeTG(monkeypatch)
+    d = recent_workday(2)
+    p = lesson_of(app, "7A", 2)
+    st = app.db.students("7A")[0]
+    call(app, 100, "POST", "/api/att/students",
+         body={"class": "7A", "date": d.isoformat(), "periods": [p], "marks": {str(st["id"]): "A"},
+               "finish": True})
+    upd = lambda text: {"message": {"chat": {"id": 9, "type": "private"}, "from": {"id": 9}, "text": text}}
+    today = d                                   # report month = month of the absence
+    _bot.handle(app, upd(st["name"]), "", today)
+    assert "លេខសម្គាល់" in tg.last()["text"]                          # needs the student id too
+    _bot.handle(app, upd(f"{st['name']} 99999"), "", today)
+    assert "រកមិនឃើញ" in tg.last()["text"]
+    other = app.db.students("7B")[0]
+    _bot.handle(app, upd(f"{other['name']} {st['code']}"), "", today)
+    assert "រកមិនឃើញ" in tg.last()["text"]                             # name must match the id
+    kh_code = st["code"].translate(str.maketrans("0123456789", "០១២៣៤៥៦៧៨៩"))
+    _bot.handle(app, upd(f"  {st['name'].replace(' ', '  ')}  {kh_code}"), "", today)
+    msg = tg.last()
+    les = app.db.lesson("7A", 2, p)
+    assert st["name"] in msg["text"] and "❌ អវត្តមាន 1 ម៉ោង" in msg["text"]
+    assert f"ម៉ោង{p} ({api.PERIOD_TIME[p]})" in msg["text"] and les["subject"] in msg["text"]
+    assert (les["teacher"] or "-") in msg["text"]
+    # month navigation via signed buttons; a forged button is ignored
+    prev = msg["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+    cb = lambda data: {"callback_query": {"id": "1", "data": data,
+                                          "message": {"chat": {"id": 9}, "message_id": 5}}}
+    _bot.handle(app, cb(prev), "", today)
+    assert "✅ គ្មានអវត្តមាន" in tg.last("editMessageText")["text"]
+    n = len(tg.sent)
+    forged = f"m:{other['id']}:{d.strftime('%Y-%m')}:000000000000"
+    _bot.handle(app, cb(forged), "", today)
+    assert [m for m, _ in tg.sent[n:]] == ["answerCallbackQuery"]

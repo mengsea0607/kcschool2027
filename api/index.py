@@ -24,6 +24,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
 
+import _bot  # noqa: E402
 import _db  # noqa: E402
 import _excel  # noqa: E402
 import _handlers as api  # noqa: E402
@@ -90,8 +91,21 @@ def get_app():
             if _app is None:
                 if not bot_token():
                     raise RuntimeError("BOT_TOKEN is not set")
-                _app = api.App(open_db(), bot_token(), admin_ids())
+                app_ = api.App(open_db(), bot_token(), admin_ids())
+                app_.start_link = start_link
+                _app = app_
     return _app
+
+
+_username = None
+
+
+def start_link(code):
+    """t.me link that opens the bot with /start <code> (teacher QR login)."""
+    global _username
+    if not _username:
+        _username = tg.call(bot_token(), "getMe").get("username")
+    return f"https://t.me/{_username}?start={code}" if _username else None
 
 
 # ------------------------------------------------------------------ telegram
@@ -108,22 +122,23 @@ def ensure_webhook(force=False):
     _hook_checked = True
     want = site_url() + "/api/telegram"
     info = tg.call(bot_token(), "getWebhookInfo")
-    if force or info.get("url") != want:
+    if force or info.get("url") != want or set(info.get("allowed_updates") or []) != set(UPDATES):
         tg.call(bot_token(), "setWebhook", url=want, secret_token=webhook_secret(),
-                allowed_updates=["message"])
+                allowed_updates=UPDATES)
+        tg.call(bot_token(), "setMyCommands", commands=[
+            {"command": "start", "description": "បើកកម្មវិធី"},
+            {"command": "help", "description": "របៀបស្វែងរកអវត្តមានសិស្ស"}])
         tg.call(bot_token(), "setChatMenuButton", menu_button={
             "type": "web_app", "text": "📋 កម្មវិធី", "web_app": {"url": site_url()}})
         info = tg.call(bot_token(), "getWebhookInfo")
     return info
 
 
+UPDATES = ["message", "callback_query"]
+
+
 def telegram_update(update):
-    msg = update.get("message") or {}
-    chat = (msg.get("chat") or {}).get("id")
-    if chat and (msg.get("text") or "").startswith("/start"):
-        tg.call(bot_token(), "sendMessage", chat_id=chat,
-                text="សួស្តី! ចុចប៊ូតុងខាងក្រោមដើម្បីបើកកម្មវិធី 👇",
-                reply_markup=tg.start_markup(site_url()))
+    _bot.handle(get_app(), update, site_url(), api.today())
 
 
 # ------------------------------------------------------------------ status page
@@ -218,7 +233,9 @@ def app(environ, start_response):
         r = api.handle(ctx, method, path, query, body, init)
         if r.filename:
             if query.get("send") == "1":            # send the Excel file to the user's chat
-                user = api.validate_init_data(init, ctx.bot_token)
+                user = api.validate_init_data(init, ctx.bot_token) or ctx.dev_user
+                if not user:
+                    return reply(start_response, 401, {"error": "សូមបើកតាម Telegram"})
                 tg.send_document(ctx.bot_token, user["id"], r.filename, r.body)
                 return reply(start_response, 200, {"ok": True, "sent": True})
             return reply(start_response, 200, r.body, r.ctype,
