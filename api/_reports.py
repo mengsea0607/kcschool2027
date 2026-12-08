@@ -66,9 +66,11 @@ def daily(db, d):
     for s in ("am", "pm"):
         for tid, st in db.teacher_status_map(iso, s).items():
             tstatus[(tid, s)] = st
+    selfm = db.self_att_map(iso)
     teach = sorted((r for r in lessons if r["teacher_id"]),
                    key=lambda r: (r["teacher"], r["period"]))
     teacher_rows = [(r["teacher"], r["period"], PERIOD_TIME[r["period"]], r["class_name"], r["subject"],
+                     LABEL.get(selfm.get((r["teacher_id"], r["period"])), "—"),
                      LABEL.get(tstatus.get((r["teacher_id"], SESSION_OF_PERIOD[r["period"]])), "—"),
                      "✔" if (r["class_name"], r["period"]) in taken else "✘") for r in teach]
     sub = f"{SCHOOL} · {_kdate(iso)}"
@@ -83,9 +85,9 @@ def daily(db, d):
                             "ស្ថានភាព"],
                  "rows": detail, "widths": [8, 6, 26, 6, 13, 16, 22, 12]},
                 {"title": "គ្រូ តាមម៉ោងបង្រៀន", "subtitle": sub + " · ✔ = បានចុះអវត្តមានសិស្ស",
-                 "header": ["គ្រូ", "ម៉ោង", "ពេលវេលា", "ថ្នាក់", "មុខវិជ្ជា", "វត្តមានគ្រូ",
-                            "ចុះអវត្តមានសិស្ស"],
-                 "rows": teacher_rows, "widths": [24, 6, 13, 8, 18, 14, 14]},
+                 "header": ["គ្រូ", "ម៉ោង", "ពេលវេលា", "ថ្នាក់", "មុខវិជ្ជា", "គ្រូចុះវត្តមានខ្លួនឯង",
+                            "វត្តមានគ្រូ (អ្នកគ្រប់គ្រង)", "ចុះអវត្តមានសិស្ស"],
+                 "rows": teacher_rows, "widths": [22, 6, 12, 8, 16, 14, 14, 12]},
             ]}
 
 

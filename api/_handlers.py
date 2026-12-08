@@ -172,7 +172,9 @@ def h_me(ctx, q, b):
     my_day, assignments = [], []
     if ctx.teacher:
         taken = db.taken_periods(d.isoformat())
-        my_day = [block_json(ctx, x, taken)
+        mine = db.self_att_map(d.isoformat(), ctx.teacher["id"])
+        my_day = [{**block_json(ctx, x, taken),
+                   "self": mine.get((ctx.teacher["id"], x["periods"][0]))}
                   for x in group_lessons(db.teacher_lessons(ctx.teacher["id"], wd))]
         assignments = [{"id": a["id"], "subject": a["subject"], "class": a["class_name"],
                         "parts": ie.score_parts(a["subject"])}
@@ -197,6 +199,32 @@ def h_link(ctx, q, b):
     return Resp(200, {"ok": True, "name": t["name"]})
 
 
+def h_logout(ctx, q, b):
+    if not ctx.teacher:
+        return err(400, "មិនទាន់ចូលជាគ្រូទេ")
+    ctx.db.logout_teacher(ctx.teacher["id"])
+    return Resp(200, {"ok": True})
+
+
+SELF_STATUSES = ("P", "L", "E")       # a teacher can't report themself absent
+
+
+def h_self_att(ctx, q, b):
+    """A teacher checks in for their own lesson today: present / late / excused."""
+    if not ctx.teacher:
+        return err(403, "សម្រាប់គ្រូ")
+    status = b.get("status")
+    if status not in SELF_STATUSES:
+        return err(400, "ស្ថានភាពមិនត្រឹមត្រូវ")
+    periods = parse_periods(b.get("periods"))
+    d = today()
+    own = {r["period"]: r["class_name"] for r in ctx.db.teacher_lessons(ctx.teacher["id"], d.isoweekday())}
+    if any(p not in own for p in periods):
+        return err(403, "នេះមិនមែនជាម៉ោងបង្រៀនរបស់អ្នកថ្ងៃនេះទេ")
+    ctx.db.set_self_att(d.isoformat(), periods, ctx.teacher["id"], own[periods[0]], status)
+    return Resp(200, {"ok": True, "status": status})
+
+
 def h_lessons(ctx, q, b):
     """Lessons of a day: ?class=7A -> that class's timetable; else my lessons (+ homeroom)."""
     d, e = parse_date(q.get("date") or today().isoformat(), ctx, writing=False)
@@ -205,7 +233,7 @@ def h_lessons(ctx, q, b):
     wd, iso = d.isoweekday(), d.isoformat()
     cls = q.get("class")
     if cls:
-        if not ctx.can_class(cls):
+        if not (ctx.is_admin or cls == ctx.homeroom):     # teachers: only their own lessons
             return err(403, "មិនមានសិទ្ធិ")
         rows = ctx.db.class_lessons(cls, wd)
     elif ctx.teacher:
@@ -240,6 +268,8 @@ def h_att_students_get(ctx, q, b):
         return Resp(200, {"class": cls, "date": iso, "periods": periods, "has_lessons": False,
                           "editable": False, "can_mark": False, "students": []})
     can_mark = all(ctx.can_mark(x, cls) for x in les)
+    if not can_mark:
+        return err(403, "អ្នកគ្មានម៉ោងបង្រៀនថ្នាក់នេះក្នុងម៉ោងនេះទេ")
     st = ctx.db.lesson_status_map(iso, periods[0], cls)
     taken = ctx.db.taken_periods(iso, cls)
     return Resp(200, {
@@ -291,6 +321,7 @@ def h_att_teachers_get(ctx, q, b):
     iso = d.isoformat()
     show_all = q.get("all") == "1"
     st = ctx.db.teacher_status_map(iso, session)
+    selfm = ctx.db.self_att_map(iso)
     teachers = ctx.db.teachers_for_session(d.isoweekday(), session, include_all=show_all)
     lessons = {}
     for r in ctx.db.q("SELECT teacher_id, period, class_name FROM schedule WHERE weekday=? "
@@ -302,7 +333,8 @@ def h_att_teachers_get(ctx, q, b):
         "has_lessons": bool(ctx.db.teachers_for_session(d.isoweekday(), session)),
         "taken": ctx.db.teacher_session_taken(iso, session),
         "teachers": [{"id": t["id"], "no": i, "name": t["name"], "role": t["role"],
-                      "lessons": lessons.get(t["id"], []), "status": st.get(t["id"])}
+                      "lessons": lessons.get(t["id"], []), "status": st.get(t["id"]),
+                      "self": {p: s for (tid, p), s in selfm.items() if tid == t["id"]}}
                      for i, t in enumerate(teachers, 1)]})
 
 
@@ -543,6 +575,8 @@ def h_exam(ctx, q, b):
 ROUTES = {
     ("GET", "/api/me"): h_me,
     ("POST", "/api/link"): h_link,
+    ("POST", "/api/logout"): h_logout,
+    ("POST", "/api/att/self"): h_self_att,
     ("GET", "/api/att/lessons"): h_lessons,
     ("GET", "/api/att/students"): h_att_students_get,
     ("POST", "/api/att/students"): h_att_students_post,

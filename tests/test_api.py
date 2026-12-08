@@ -138,11 +138,17 @@ def test_lessons_list(app):
     blk = next((x for x in mine if len(x["periods"]) > 1), None)
     if blk:
         assert blk["time"].startswith(api.PERIOD_TIME[blk["periods"][0]].split("-")[0])
-    # a class he teaches, viewed by class: other teachers' lessons can't be marked
+    # teachers can't browse other classes - only their homeroom; admins any class
     cls = next(c for c, p in own if c != "12C")
-    by_class = call(app, 300, "GET", "/api/att/lessons", {"date": d, "class": cls}).body["lessons"]
-    assert any(not x["can_mark"] for x in by_class) and any(x["can_mark"] for x in by_class)
-    assert call(app, 100, "GET", "/api/att/lessons", {"date": d, "class": "12A"}).status == 403
+    assert call(app, 300, "GET", "/api/att/lessons", {"date": d, "class": cls}).status == 403
+    assert call(app, 300, "GET", "/api/att/lessons", {"date": d, "class": "12C"}).status == 200
+    by_class = call(app, 200, "GET", "/api/att/lessons", {"date": d, "class": cls}).body["lessons"]
+    assert by_class and all(x["can_mark"] for x in by_class)
+    # nor open the student list of another teacher's lesson in a class he teaches
+    other = next(x for x in by_class if x["teacher"] != "ណុប ដេត")
+    q = {"class": cls, "date": d, "periods": ",".join(map(str, other["periods"]))}
+    assert call(app, 300, "GET", "/api/att/students", q).status == 403
+    assert call(app, 200, "GET", "/api/att/students", q).status == 200
 
 
 def test_overview_counts_lessons(app):
@@ -315,7 +321,7 @@ def test_bot_teacher_qr_link(app, monkeypatch):
     assert tg.last()["reply_markup"]["inline_keyboard"][0][0]["web_app"]["url"] == "https://x.vercel.app"
 
 
-def test_bot_parent_search(app, monkeypatch):
+def test_bot_parent_search_by_name(app, monkeypatch):
     import _bot
     tg = FakeTG(monkeypatch)
     d = recent_workday(2)
@@ -326,15 +332,10 @@ def test_bot_parent_search(app, monkeypatch):
                "finish": True})
     upd = lambda text: {"message": {"chat": {"id": 9, "type": "private"}, "from": {"id": 9}, "text": text}}
     today = d                                   # report month = month of the absence
-    _bot.handle(app, upd(st["name"]), "", today)
-    assert "លេខសម្គាល់" in tg.last()["text"]                          # needs the student id too
-    _bot.handle(app, upd(f"{st['name']} 99999"), "", today)
+    _bot.handle(app, upd("ឈ្មោះមិនមាន ទាល់តែសោះ"), "", today)
     assert "រកមិនឃើញ" in tg.last()["text"]
-    other = app.db.students("7B")[0]
-    _bot.handle(app, upd(f"{other['name']} {st['code']}"), "", today)
-    assert "រកមិនឃើញ" in tg.last()["text"]                             # name must match the id
-    kh_code = st["code"].translate(str.maketrans("0123456789", "០១២៣៤៥៦៧៨៩"))
-    _bot.handle(app, upd(f"  {st['name'].replace(' ', '  ')}  {kh_code}"), "", today)
+    # name only, extra spaces ignored
+    _bot.handle(app, upd(f"  {st['name'].replace(' ', '  ')} "), "", today)
     msg = tg.last()
     les = app.db.lesson("7A", 2, p)
     assert st["name"] in msg["text"] and "❌ អវត្តមាន 1 ម៉ោង" in msg["text"]
@@ -346,7 +347,74 @@ def test_bot_parent_search(app, monkeypatch):
                                           "message": {"chat": {"id": 9}, "message_id": 5}}}
     _bot.handle(app, cb(prev), "", today)
     assert "✅ គ្មានអវត្តមាន" in tg.last("editMessageText")["text"]
+    other = app.db.students("7B")[0]
     n = len(tg.sent)
-    forged = f"m:{other['id']}:{d.strftime('%Y-%m')}:000000000000"
-    _bot.handle(app, cb(forged), "", today)
+    _bot.handle(app, cb(f"m:{other['id']}:{d.strftime('%Y-%m')}:000000000000"), "", today)
     assert [m for m, _ in tg.sent[n:]] == ["answerCallbackQuery"]
+    # two students with the same name -> choose by class
+    twin = app.db.students("7B")[1]
+    app.db.q("UPDATE students SET name=? WHERE id=? RETURNING 1", (st["name"], twin["id"]))
+    _bot.handle(app, upd(st["name"]), "", today)
+    kb = tg.last()["reply_markup"]["inline_keyboard"]
+    assert len(kb) == 2 and {"7A", "7B"} == {b[0]["text"].split()[-1] for b in kb}
+    _bot.handle(app, cb(kb[1][0]["callback_data"]), "", today)
+    assert "ថ្នាក់ 7B" in tg.last("editMessageText")["text"]
+    # part of a name -> suggestions
+    part = st["name"].split()[-1]
+    if len(part) >= 4:
+        _bot.handle(app, upd(part), "", today)
+        assert "inline_keyboard" in tg.last().get("reply_markup", {}) or st["name"] in tg.last()["text"]
+
+
+def test_teacher_self_checkin(app):
+    d = api.today()
+    tid = app.teachers["ណុប ដេត"]["id"]
+    mine = app.db.teacher_lessons(tid, d.isoweekday())
+    if d.isoweekday() == 7 or not mine:
+        assert call(app, 300, "POST", "/api/att/self", body={"periods": [1], "status": "P"}).status == 403
+        return
+    p = mine[0]["period"]
+    assert call(app, 300, "POST", "/api/att/self", body={"periods": [p], "status": "L"}).status == 200
+    me = call(app, 300, "GET", "/api/me").body
+    assert next(x for x in me["my_day"] if p in x["periods"])["self"] == "L"
+    assert call(app, 300, "POST", "/api/att/self", body={"periods": [p], "status": "A"}).status == 400
+    not_mine = next((x for x in range(1, 9) if x not in {r["period"] for r in mine}), None)
+    if not_mine:
+        assert call(app, 300, "POST", "/api/att/self", body={"periods": [not_mine], "status": "P"}).status == 403
+    assert call(app, 111, "POST", "/api/att/self", body={"periods": [p], "status": "P"}).status == 403
+    ta = call(app, 200, "GET", "/api/att/teachers",
+              {"date": d.isoformat(), "session": "am" if p <= 4 else "pm"}).body
+    assert next(t for t in ta["teachers"] if t["id"] == tid)["self"] == {p: "L"}
+    rep = openpyxl.load_workbook(io.BytesIO(call(app, 200, "GET", "/api/report/file",
+                                                 {"kind": "daily", "date": d.isoformat()}).body))
+    rows = [list(r) for r in rep.worksheets[2].iter_rows(min_row=5, values_only=True)]
+    assert any(r[0] == "ណុប ដេត" and r[1] == p and r[5] == "មកយឺត" for r in rows)
+
+
+def test_only_admin_roles_manage_teachers(app):
+    t = app.teachers["អឿន លាងហយ"]                    # role ប្រធានក្រុម - not an admin
+    app.db.link_teacher(t["link_code"], 600)
+    me = call(app, 600, "GET", "/api/me").body
+    assert me["teacher"]["role"] == "ប្រធានក្រុម" and not me["is_admin"]
+    d = recent_workday(2).isoformat()
+    assert call(app, 600, "GET", "/api/att/teachers", {"date": d, "session": "am"}).status == 403
+    assert call(app, 600, "POST", "/api/att/teachers", body={"date": d, "session": "am", "marks": {}}).status == 403
+    assert call(app, 600, "GET", "/api/admin").status == 403
+    for uid in (200, 111):                              # នាយក (Excel role) and ADMIN_IDS
+        assert call(app, uid, "GET", "/api/att/teachers", {"date": d, "session": "am"}).status == 200
+
+
+def test_logout_keeps_code(app, monkeypatch):
+    t = app.teachers["សាម សេង"]
+    assert call(app, 777, "POST", "/api/link", body={"code": t["link_code"]}).status == 200
+    assert call(app, 777, "GET", "/api/me").body["teacher"]["name"] == "សាម សេង"
+    assert call(app, 777, "POST", "/api/logout").status == 200
+    assert call(app, 777, "GET", "/api/me").body["teacher"] is None
+    assert call(app, 777, "POST", "/api/logout").status == 400
+    # same code / printed QR works again, also from another phone
+    assert call(app, 778, "POST", "/api/link", body={"code": t["link_code"]}).status == 200
+    import _bot
+    tg = FakeTG(monkeypatch)
+    upd = {"message": {"chat": {"id": 778, "type": "private"}, "from": {"id": 778}, "text": "/logout"}}
+    _bot.handle(app, upd, "", api.today())
+    assert "ចាកចេញ" in tg.last()["text"] and app.db.teacher_by_tg(778) is None

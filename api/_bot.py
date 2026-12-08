@@ -2,7 +2,7 @@
 
   /start              welcome + button that opens the Mini App
   /start 123456       a teacher scanned their QR code -> link the account
-  <name> <student id> a parent looks up a child's absences (month by month)
+  <student name>      a parent looks up a child's absences (month by month)
 """
 import calendar
 import datetime as dt
@@ -16,8 +16,9 @@ from _db import LABEL, MONTHS, PERIOD_TIME, WEEKDAYS
 ICON = {"A": "❌", "L": "🕒", "E": "📝"}
 KH2EN = str.maketrans("០១២៣៤៥៦៧៨៩", "0123456789")
 MAX_LINES = 40
-HELP = ("👨‍👩‍👧 មាតាបិតា/អាណាព្យាបាល៖ ផ្ញើ ឈ្មោះសិស្ស និងលេខសម្គាល់សិស្ស ជាមួយគ្នា ដើម្បីមើលអវត្តមាន\n"
-        "ឧទាហរណ៍៖  សុខ ដារា 14500\n\n"
+MAX_CHOICES = 8
+HELP = ("👨‍👩‍👧 មាតាបិតា/អាណាព្យាបាល៖ ផ្ញើ ឈ្មោះសិស្ស ដើម្បីមើលអវត្តមាន\n"
+        "ឧទាហរណ៍៖  សុខ ដារា\n\n"
         "👩‍🏫 គ្រូ៖ ស្កេន QR ដែលទទួលពីនាយក/លេខា ឬចុចប៊ូតុងខាងក្រោម ហើយបញ្ចូលលេខកូដ ៦ខ្ទង់")
 
 
@@ -27,6 +28,11 @@ def _norm_name(s):
 
 def _sign(token, payload):
     return hmac.new(token.encode(), payload.encode(), hashlib.sha256).hexdigest()[:12]
+
+
+def _cb(token, student_id, ym):
+    """Signed button data: shows that student's month, and can't be forged for another."""
+    return f"m:{student_id}:{ym}:{_sign(token, f'{student_id}:{ym}')}"
 
 
 def _shift(ym, n):
@@ -63,26 +69,27 @@ def report_markup(token, student_id, ym, today_ym):
     btn = []
     prev = _shift(ym, -1)
     btn.append({"text": f"◀️ ខែ{MONTHS[int(prev[5:])]}",
-                "callback_data": f"m:{student_id}:{prev}:{_sign(token, f'{student_id}:{prev}')}"})
+                "callback_data": _cb(token, student_id, prev)})
     if ym < today_ym:
         nxt = _shift(ym, 1)
         btn.append({"text": f"ខែ{MONTHS[int(nxt[5:])]} ▶️",
-                    "callback_data": f"m:{student_id}:{nxt}:{_sign(token, f'{student_id}:{nxt}')}"})
+                    "callback_data": _cb(token, student_id, nxt)})
     return {"inline_keyboard": [btn]}
 
 
-def find_student(db, text):
-    """'<name> <code>' -> (student | None, reason)"""
-    t = (text or "").translate(KH2EN)
-    codes = re.findall(r"\d{3,}", t)
-    name = _norm_name(re.sub(r"\d+", " ", t))
-    if not codes or not name:
-        return None, "format"
-    for code in codes:
-        for s in db.find_student(code):
-            if _norm_name(s["name"]) == name:
-                return s, None
-    return None, "not_found"
+def find_students(db, text):
+    """Student name -> matching students: exact name (spaces ignored) first, else names
+    that contain what was typed."""
+    q = _norm_name(re.sub(r"\d+", " ", (text or "").translate(KH2EN)))
+    if len(q) < 2:
+        return []
+    everyone = db.students_all()
+    exact = [s for s in everyone if _norm_name(s["name"]) == q]
+    if exact:
+        return exact
+    if len(q) < 4:                       # too short to guess
+        return []
+    return [s for s in everyone if q in _norm_name(s["name"])]
 
 
 def handle(app, update, site_url, today):
@@ -132,16 +139,29 @@ def handle(app, update, site_url, today):
         if t:
             return say(f"សួស្តី {t['name']}! ចុចប៊ូតុងខាងក្រោមដើម្បីបើកកម្មវិធី 👇", open_app)
         return say("សួស្តី! 🙏\n\n" + HELP, open_app)
+    if text.startswith("/logout"):
+        t = db.teacher_by_tg(user)
+        if not t:
+            return say("អ្នកមិនទាន់ចូលជាគ្រូទេ។")
+        db.logout_teacher(t["id"])
+        return say(f"🚪 {t['name']} បានចាកចេញ។ ស្កេន QR ឬវាយលេខកូដម្តងទៀត ដើម្បីចូលវិញ។")
     if text.startswith("/help"):
         return say(HELP, open_app)
     if text.startswith("/"):
         return
 
-    s, why = find_student(db, text)
-    if not s:
-        if why == "format":
-            return say("សូមផ្ញើ ឈ្មោះសិស្ស និងលេខសម្គាល់សិស្ស ជាមួយគ្នា\nឧទាហរណ៍៖  សុខ ដារា 14500")
-        return say("🔍 រកមិនឃើញសិស្សដែលមានឈ្មោះ និងលេខសម្គាល់នេះទេ។\n"
-                   "សូមពិនិត្យអក្ខរាវិរុទ្ធឈ្មោះ និងលេខសម្គាល់ (មាននៅលើកាតសិស្ស ឬសួរគ្រូបន្ទុកថ្នាក់)។")
+    found = find_students(db, text)
     ym = today.strftime("%Y-%m")
-    say(report_text(db, s, ym), report_markup(token, s["id"], ym, ym))
+    if not found:
+        return say("🔍 រកមិនឃើញសិស្សឈ្មោះនេះទេ។ សូមពិនិត្យអក្ខរាវិរុទ្ធ ហើយផ្ញើ គោត្តនាម និងនាម ពេញ\n"
+                   "ឧទាហរណ៍៖  សុខ ដារា")
+    if len(found) == 1:
+        s = found[0]
+        return say(report_text(db, s, ym), report_markup(token, s["id"], ym, ym))
+    if len(found) > MAX_CHOICES:
+        return say(f"🔍 មានសិស្ស {len(found)} នាក់ដែលមានឈ្មោះស្រដៀងនេះ។ សូមផ្ញើ គោត្តនាម និងនាម ពេញ។")
+    found.sort(key=lambda s: (s["class_name"], s["name"]))
+    say("🔍 មានសិស្សច្រើននាក់ដែលមានឈ្មោះនេះ។ សូមជ្រើសរើស៖", {"inline_keyboard": [
+        [{"text": f"{s['name']} · ថ្នាក់ {s['class_name']}",
+          "callback_data": _cb(token, s["id"], ym)}]
+        for s in found]})

@@ -95,6 +95,11 @@ input.sc.bad{border-color:var(--a);background:color-mix(in srgb,var(--a) 10%,tra
 .sw .chip{flex:1;text-align:center}
 .hide{display:none}
 .spin{text-align:center;color:var(--muted);padding:40px 0}
+.login{text-align:center;padding:22px 18px}
+.btn.big{min-height:52px;font-size:16px}
+.or{display:flex;align-items:center;gap:10px;color:var(--muted);font-size:13px;margin:16px 0}
+.or:before,.or:after{content:"";flex:1;border-top:1px solid var(--line)}
+input.code{text-align:center;font-size:26px;letter-spacing:10px;font-weight:600;min-height:56px}
 .lesson{display:flex;gap:10px;align-items:center;background:var(--card);border:1px solid var(--line);border-radius:12px;
   padding:10px 12px;margin:8px 0;cursor:pointer}
 .lesson>div:first-child{width:104px;flex:none;line-height:1.3}
@@ -207,11 +212,54 @@ function render() {
 
 /* ---------- link ---------- */
 function viewLink() {
-  return `<div class="card"><h2 style="margin-top:0">ភ្ជាប់គណនីគ្រូ</h2>
-  <p class="muted">សូមសុំលេខកូដ ៦ខ្ទង់ពីនាយក ឬលេខា ហើយបញ្ចូលខាងក្រោម។</p>
-  <input type="text" id="linkcode" inputmode="numeric" maxlength="6" placeholder="123456">
-  <p class="err small" id="linkerr"></p>
-  <button class="btn block" data-act="link">ភ្ជាប់</button></div>`;
+  return `<div class="card login">
+    <div style="font-size:42px">🔐</div>
+    <h2 style="margin:4px 0 2px">ចូលប្រើសម្រាប់គ្រូ</h2>
+    <p class="muted small" style="margin:0 0 14px">ស្កេន QR ឬវាយលេខកូដ ៦ខ្ទង់ ដែលទទួលពីនាយក ឬលេខា</p>
+    <button class="btn block big" data-act="scan">📷 ស្កេន QR Code</button>
+    <div class="or"><span>ឬ</span></div>
+    <input type="text" id="linkcode" class="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="••••••">
+    <p class="err small" id="linkerr"></p>
+    <button class="btn block ghost big" data-act="link">➡️ ចូល</button>
+  </div>
+  <div class="card small muted">👨‍👩‍👧 <b>មាតាបិតា/អាណាព្យាបាល៖</b> មិនចាំបាច់ចូលទេ — ត្រឡប់ទៅ chat bot ហើយផ្ញើ <b>ឈ្មោះសិស្ស</b> ឧ. «សុខ ដារា»
+    ${TG ? '<button class="btn ghost block" data-act="closeapp" style="margin-top:10px">ត្រឡប់ទៅ chat</button>' : ''}</div>`;
+}
+function codeFromQR(text) {
+  const t = String(text || '').trim().replace(/[០-៩]/g, c => KH.indexOf(c));
+  const m = t.match(/[?&]start=(\d{6})\b/) || t.match(/^(\d{6})$/);
+  return m ? m[1] : null;
+}
+async function doLink(code) {
+  const err = $('#linkerr');
+  code = String(code || '').replace(/[០-៩]/g, c => KH.indexOf(c)).replace(/\D/g, '');
+  if (code.length !== 6) { if (err) err.textContent = 'លេខកូដត្រូវមាន ៦ខ្ទង់'; return; }
+  try {
+    const r = await api('POST', '/api/link', { body: { code } });
+    try { TG && TG.HapticFeedback.notificationOccurred('success'); } catch (e) {}
+    S.me = await api('GET', '/api/me'); S.tab = 'home'; render(); toast(`✅ សួស្តី ${r.name}`);
+  } catch (e) {
+    try { TG && TG.HapticFeedback.notificationOccurred('error'); } catch (x) {}
+    if ($('#linkerr')) $('#linkerr').textContent = e.message; else toast(e.message);
+  }
+}
+function scanQR() {
+  const ok = TG && TG.showScanQrPopup && (!TG.isVersionAtLeast || TG.isVersionAtLeast('6.4'));
+  if (!ok) { $('#linkerr').textContent = 'ការស្កេនដំណើរការតែក្នុង Telegram លើទូរស័ព្ទ — សូមវាយលេខកូដខាងក្រោម'; return; }
+  try {
+    TG.showScanQrPopup({ text: 'ដាក់ QR របស់អ្នកក្នុងប្រអប់' }, text => {
+      const code = codeFromQR(text);
+      if (!code) { toast('QR នេះមិនមែនជា QR ចូលប្រើរបស់គ្រូទេ'); return false; }
+      setTimeout(() => doLink(code), 0);
+      return true;                                  // close the scanner
+    });
+  } catch (e) { $('#linkerr').textContent = 'មិនអាចបើកកាមេរ៉ាបានទេ — សូមវាយលេខកូដ'; }
+}
+function askConfirm(msg) {
+  return new Promise(res => {
+    try { if (TG && TG.showConfirm && TG.isVersionAtLeast('6.2')) return TG.showConfirm(msg, ok => res(!!ok)); } catch (e) {}
+    res(confirm(msg));
+  });
 }
 
 /* ---------- shared bits ---------- */
@@ -255,6 +303,12 @@ function viewHome() {
     if (items.length) h += `<p class="muted small" style="margin:8px 0 0">ចុចលើម៉ោង ដើម្បីចុះអវត្តមាន</p>`;
     h += `</div>`;
   }
+  if (m.teacher && m.my_day.length && m.weekday !== 7) {
+    h += `<div class="card"><h2 style="margin-top:0">🙋 ចុះវត្តមានរបស់ខ្ញុំ</h2><div class="muted small" style="margin-bottom:4px">ចុចនៅពេលអ្នកចូលបង្រៀនម៉ោងនីមួយៗ</div>` +
+      m.my_day.map((l, i) => `<div class="srow"><span class="nm"><b>${ptxt(l.periods)}</b> · ${esc(l.class)}<div class="muted small">${kh(l.time)} · ${esc(l.subject || '')}</div></span>
+        <div class="seg">${['P', 'L', 'E'].map(k => `<button data-act="selfatt" data-i="${i}" data-s="${k}" class="${l.self === k ? 'sel' : ''}" aria-label="${LABEL[k]}">${ICON[k]}</button>`).join('')}</div></div>`).join('') +
+      `<div class="legend"><span>✅ មកបង្រៀន</span><span>🕒 មកយឺត</span><span>📝 សុំច្បាប់</span></div></div>`;
+  }
   if (m.is_admin) h += `<div class="card" id="ov"><h2 style="margin-top:0">📊 សង្ខេបថ្ងៃនេះ</h2><div class="spin" style="padding:10px">កំពុងផ្ទុក…</div></div>`;
   const mine = m.classes.filter(c => c.homeroom);
   if (mine.length) h += `<div class="card small">⭐ អ្នកជាគ្រូបន្ទុកថ្នាក់ <b>${mine.map(c => c.name).join(', ')}</b> (${kh(mine[0].count)} នាក់) — អាចចុះអវត្តមានថ្នាក់នេះគ្រប់ម៉ោង និងទាញយកតារាងពិន្ទុ</div>`;
@@ -282,15 +336,19 @@ async function loadOverview() {
 function viewAtt() {
   const a = S.att, m = S.me;
   let h = `<h2>📋 ចុះអវត្តមាន</h2>` + dateNav(a.date, 'day');
-  if (m.is_admin || m.classes.length) {
+  if (m.is_admin) {
     h += `<div class="row wrap" style="margin-bottom:6px">${m.teacher ? `<button class="chip ${!a.cls ? 'on' : ''}" data-act="pickcls" data-cls="">ម៉ោងរបស់ខ្ញុំ</button>` : ''}` +
       m.classes.map(c => `<button class="chip ${a.cls === c.name ? 'on' : ''}" data-act="pickcls" data-cls="${c.name}">${c.homeroom ? '⭐' : ''}${c.name}</button>`).join('') + `</div>`;
+  } else if (m.homeroom) {
+    h += `<p class="muted small" style="margin:0 0 6px">ម៉ោងបង្រៀនរបស់អ្នក + ម៉ោងទាំងអស់នៃថ្នាក់ ⭐${esc(m.homeroom)}</p>`;
   }
   if (!m.teacher && !a.cls) return h + `<p class="muted">ជ្រើសថ្នាក់ដើម្បីចាប់ផ្តើម</p>`;
   if (!a.lessons) return h + `<div class="spin">កំពុងផ្ទុក…</div>`;
   if (!a.sel) {
     if (!a.lessons.length) return h + `<div class="card muted">គ្មានម៉ោងសិក្សាក្នុងថ្ងៃនេះទេ (តាមកាលវិភាគ)។</div>`;
-    return h + `<p class="muted small" style="margin:4px 0">ជ្រើសម៉ោង និងមុខវិជ្ជា៖</p>` + a.lessons.map(lessonCard).join('');
+    const shown = m.is_admin ? a.lessons : a.lessons.filter(l => l.can_mark);
+    if (!shown.length) return h + `<div class="card muted">គ្មានម៉ោងបង្រៀនរបស់អ្នកក្នុងថ្ងៃនេះទេ។</div>`;
+    return h + `<p class="muted small" style="margin:4px 0">ជ្រើសម៉ោង និងមុខវិជ្ជា៖</p>` + a.lessons.map((l, i) => shown.includes(l) ? lessonCard(l, i) : '').join('');
   }
   const l = a.sel;
   h += `<div class="card" style="padding:10px 12px"><div class="row"><button class="chip" data-act="unsel">‹</button>
@@ -432,7 +490,12 @@ function viewMore() {
   if (r === 'files') return viewFiles();
   if (r === 'tatt') return viewTAtt();
   if (r === 'admin') return viewAdmin();
-  let h = `<h2>ផ្សេងៗ</h2><div class="card list" style="padding:2px 14px">
+  const t = m.teacher;
+  let h = `<h2>ផ្សេងៗ</h2><div class="card row"><div style="font-size:30px">👤</div><div class="grow">
+      <b>${esc(t ? t.name : (m.user.first_name || 'អ្នកគ្រប់គ្រង'))}</b>
+      <div class="muted small">${t ? esc([t.role, t.homeroom ? '⭐ គ្រូបន្ទុកថ្នាក់ ' + t.homeroom : ''].filter(Boolean).join(' · ') || 'គ្រូ') : 'អ្នកគ្រប់គ្រង (ADMIN_IDS)'}${m.is_admin && t ? ' · អ្នកគ្រប់គ្រង' : ''}</div></div>
+      ${t ? '<button class="chip" data-act="logout">🚪 ចាកចេញ</button>' : ''}</div>
+    <div class="card list" style="padding:2px 14px">
     <div class="li" data-act="more" data-to="report"><span>📊 អវត្តមានថ្នាក់ប្រចាំខែ</span><span>›</span></div>
     <div class="li" data-act="more" data-to="files"><span>📥 ទាញយករបាយការណ៍ (Excel / PDF)</span><span>›</span></div>`;
   if (m.is_admin) h += `
@@ -502,9 +565,10 @@ function viewTAtt() {
   h += `<div class="row" style="justify-content:space-between;margin-top:10px"><span class="pill ${d.taken ? 'ok' : 'wait'}">${d.taken ? '✔️ បានរក្សាទុក' : '⏳ មិនទាន់រក្សាទុក'}</span>
     <label class="small"><input type="checkbox" data-act="tall" ${t.all ? 'checked' : ''}> បង្ហាញគ្រូទាំងអស់</label></div>
     <div class="legend">${Object.keys(ICON).map(k => `<span>${ICON[k]} ${LABEL[k]}</span>`).join('')}</div>
+    <div class="muted small">រូបក្រោយម៉ោង (ឧ. ៥·12D✅) = គ្រូចុះវត្តមានខ្លួនឯង</div>
     <div class="card" style="padding:4px 12px">` + d.teachers.map(x => {
     const st = t.dirty[x.id] ?? x.status;
-    return `<div class="srow"><span class="no">${kh(x.no)}</span><span class="nm">${esc(x.name)}<div class="muted small">${x.lessons.length ? 'ម៉ោង ' + esc(x.lessons.map(l => kh(l.split(':')[0]) + '·' + l.split(':')[1]).join(' ')) : esc(x.role || 'មិនមានម៉ោង')}</div></span><div class="seg">${
+    return `<div class="srow"><span class="no">${kh(x.no)}</span><span class="nm">${esc(x.name)}<div class="muted small">${x.lessons.length ? 'ម៉ោង ' + x.lessons.map(l => { const [p, c] = l.split(':'); return kh(p) + '·' + esc(c) + (x.self[p] ? ICON[x.self[p]] : ''); }).join(' ') : esc(x.role || 'មិនមានម៉ោង')}</div></span><div class="seg">${
       ['P','A','L','E'].map(k => `<button data-act="tmark" data-id="${x.id}" data-s="${k}" class="${(st || 'P') === k ? 'sel' : ''} ${!st && k === 'P' ? 'dflt' : ''}">${ICON[k]}</button>`).join('')}</div></div>`;
   }).join('') + `</div>`;
   return h;
@@ -570,13 +634,23 @@ document.addEventListener('click', async ev => {
   const el = ev.target.closest('[data-act]'); if (!el || el.disabled) return;
   const act = el.dataset.act, a = S.att;
   try {
-    if (act === 'link') {
-      const code = $('#linkcode').value.trim();
-      try { await api('POST', '/api/link', { body: { code } }); S.me = await api('GET', '/api/me'); render(); toast('ភ្ជាប់ជោគជ័យ'); }
-      catch (e) { $('#linkerr').textContent = e.message; }
+    if (act === 'link') { await doLink($('#linkcode').value); }
+    else if (act === 'scan') { scanQR(); }
+    else if (act === 'closeapp') { try { TG.close(); } catch (e) {} }
+    else if (act === 'logout') {
+      if (!(await askConfirm('ចាកចេញពីគណនីគ្រូ? អ្នកអាចចូលវិញដោយស្កេន QR ឬលេខកូដដដែល។'))) return;
+      await api('POST', '/api/logout');
+      S.me = await api('GET', '/api/me'); S.tab = 'home'; S.more = null;
+      S.att = { cls: null, date: S.me.today, lessons: null, sel: null, data: null, dirty: {} };
+      S.sc = { aid: null, part: null, exam: null, data: null, vals: {} };
+      render(); toast('🚪 បានចាកចេញ');
     } else if (act === 'homelesson') {
       const l = S.me.my_day[+el.dataset.i];
       S.tab = 'att'; a.date = S.me.today; a.cls = null; a.lessons = S.me.my_day; a.sel = l; loadAtt();
+    } else if (act === 'selfatt') {
+      const l = S.me.my_day[+el.dataset.i], st = el.dataset.s;
+      await api('POST', '/api/att/self', { body: { periods: l.periods, status: st } });
+      l.self = st; buzz(); render(); toast(`${ICON[st]} បានចុះវត្តមាន ${ptxt(l.periods)}`);
     } else if (act === 'pickcls') { a.cls = el.dataset.cls || null; loadLessons(); }
     else if (act === 'picklesson') { a.sel = a.lessons[+el.dataset.i]; loadAtt(); }
     else if (act === 'unsel') { a.sel = null; a.data = null; a.dirty = {}; render(); }
@@ -652,6 +726,13 @@ document.addEventListener('click', async ev => {
 
 document.addEventListener('input', ev => {
   const t = ev.target;
+  if (t.id === 'linkcode') {
+    const v = t.value.replace(/[០-៩]/g, c => KH.indexOf(c)).replace(/\D/g, '').slice(0, 6);
+    if (v !== t.value) t.value = v;
+    $('#linkerr').textContent = '';
+    if (v.length === 6) doLink(v);                   // auto-submit the 6th digit
+    return;
+  }
   if (t.id === 'q') { S.att.q = t.value; $('#slist').innerHTML = studentRows(); }
   else if (t.classList.contains('sc')) {
     const id = t.dataset.id, x = S.sc.data.students.find(s => s.id == id), v = t.value.trim();
@@ -669,6 +750,7 @@ document.addEventListener('change', ev => {
   else if (t.dataset && t.dataset.act === 'tall') { S.ta.all = t.checked; loadTAtt(); }
 });
 document.addEventListener('keydown', ev => {
+  if (ev.key === 'Enter' && ev.target.id === 'linkcode') { ev.preventDefault(); doLink(ev.target.value); return; }
   if (ev.key === 'Enter' && ev.target.classList && ev.target.classList.contains('sc')) {
     ev.preventDefault();
     const all = [...document.querySelectorAll('.sc')], i = all.indexOf(ev.target);

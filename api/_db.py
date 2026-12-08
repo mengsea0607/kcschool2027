@@ -74,6 +74,9 @@ CREATE TABLE IF NOT EXISTS lessons_taken(
   subject TEXT, teacher_id INTEGER, taken_by BIGINT, taken_at TEXT,
   PRIMARY KEY(date, period, class_name));
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS teacher_lesson_att(
+  date TEXT NOT NULL, period INTEGER NOT NULL, teacher_id INTEGER NOT NULL, class_name TEXT,
+  status TEXT NOT NULL, updated_at TEXT, PRIMARY KEY(date, period, teacher_id));
 CREATE TABLE IF NOT EXISTS teacher_att(
   date TEXT NOT NULL, session TEXT NOT NULL, teacher_id INTEGER NOT NULL,
   status TEXT NOT NULL, marked_by BIGINT, updated_at TEXT,
@@ -317,6 +320,11 @@ class DB:
             c.execute("UPDATE teachers SET tg_id=? WHERE id=?", (tg_id, t["id"]))
         return self.teacher(t["id"]), None
 
+    def logout_teacher(self, tid):
+        """The teacher signs out themself: the link code (and printed QR) stay valid."""
+        with self.conn() as c:
+            c.execute("UPDATE teachers SET tg_id=NULL WHERE id=?", (tid,))
+
     def unlink_teacher(self, tid):
         with self.conn() as c:
             c.execute("UPDATE teachers SET tg_id=NULL, link_code=? WHERE id=?",
@@ -515,8 +523,25 @@ class DB:
                           (cls, ym + "%"))["n"]
         return [(s, per.get(s["id"], {})) for s in self.students(cls)], lessons
 
-    def find_student(self, code):
-        return self.q("SELECT * FROM students WHERE code=?", (code,))
+    def students_all(self):
+        return self.q("SELECT * FROM students")
+
+    # ------------------------------------------------- teacher self check-in (per lesson)
+    def set_self_att(self, date, periods, tid, cls, status):
+        now = now_iso()
+        with self.conn() as c:
+            for p in periods:
+                c.execute("INSERT INTO teacher_lesson_att VALUES(?,?,?,?,?,?) ON CONFLICT(date,period,teacher_id) "
+                          "DO UPDATE SET status=excluded.status, class_name=excluded.class_name, "
+                          "updated_at=excluded.updated_at", (date, p, tid, cls, status, now))
+
+    def self_att_map(self, date, tid=None):
+        """{(teacher_id, period): status}"""
+        sql, args = "SELECT teacher_id, period, status FROM teacher_lesson_att WHERE date=?", [date]
+        if tid:
+            sql += " AND teacher_id=?"
+            args.append(tid)
+        return {(r["teacher_id"], r["period"]): r["status"] for r in self.q(sql, args)}
 
     # ------------------------------------------------- teacher attendance
     def teachers_for_session(self, weekday, session, include_all=False):

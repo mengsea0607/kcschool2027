@@ -127,7 +127,8 @@ def ensure_webhook(force=False):
                 allowed_updates=UPDATES)
         tg.call(bot_token(), "setMyCommands", commands=[
             {"command": "start", "description": "បើកកម្មវិធី"},
-            {"command": "help", "description": "របៀបស្វែងរកអវត្តមានសិស្ស"}])
+            {"command": "help", "description": "របៀបស្វែងរកអវត្តមានសិស្ស"},
+            {"command": "logout", "description": "គ្រូចាកចេញពីគណនី"}])
         tg.call(bot_token(), "setChatMenuButton", menu_button={
             "type": "web_app", "text": "📋 កម្មវិធី", "web_app": {"url": site_url()}})
         info = tg.call(bot_token(), "getWebhookInfo")
