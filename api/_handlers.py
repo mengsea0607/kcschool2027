@@ -409,7 +409,7 @@ def h_scores_get(ctx, q, b):
     sm = ctx.db.score_map(a["class_name"], part, e["id"])
     return Resp(200, {
         "subject": a["subject"], "part": part, "class": a["class_name"],
-        "exam": {"id": e["id"], "name": e["name"], "max": e["max_score"]},
+        "exam": {"id": e["id"], "name": e["name"], "max": ie.part_max(part, e["max_score"])},
         "students": [{"id": s["id"], "no": i, "name": s["name"], "score": sm.get(s["id"])}
                      for i, s in enumerate(ctx.db.students(a["class_name"]), 1)]})
 
@@ -423,7 +423,7 @@ def h_scores_post(ctx, q, b):
     if not part:
         return err(400, "សូមជ្រើសផ្នែកមុខវិជ្ជា")
     ids = {s["id"] for s in ctx.db.students(a["class_name"])}
-    clean = {}
+    clean, mx = {}, ie.part_max(part, e["max_score"])
     for sid, v in (b.get("scores") or {}).items():
         if int(sid) not in ids:
             return err(400, "សិស្សមិនស្ថិតក្នុងថ្នាក់នេះ")
@@ -433,8 +433,8 @@ def h_scores_post(ctx, q, b):
             v = float(v)
         except (TypeError, ValueError):
             return err(400, "ពិន្ទុមិនត្រឹមត្រូវ")
-        if not (0 <= v <= e["max_score"]):
-            return err(400, f"ពិន្ទុត្រូវនៅចន្លោះ 0–{e['max_score']:g}")
+        if not (0 <= v <= mx):
+            return err(400, f"ពិន្ទុត្រូវនៅចន្លោះ 0–{mx:g}")
         clean[int(sid)] = v
     for sid, v in clean.items():
         ctx.db.set_score(sid, part, e["id"], v, ctx.tg)

@@ -117,6 +117,14 @@ def daily(db, d, cls=None):
             "landscape": True, "sections": sections}
 
 
+def _full_marks(cols, mx):
+    """'100' or '100 (គណិតវិទ្យា 150, អក្សរសាស្ត្រខ្មែរ 150)' for the columns shown."""
+    odd = [f"{c} {ie.part_max(c, mx):g}" for c in cols if ie.part_max(c, mx) != mx]
+    if odd and len(odd) == len(cols):
+        return ", ".join(odd)
+    return f"{mx:g}" + (f" ({', '.join(odd)})" if odd else "")
+
+
 def my_scores(db, a, exam):
     """Scores a subject teacher entered for one class and exam (Khmer: three columns)."""
     parts = ie.score_parts(a["subject"])
@@ -127,7 +135,7 @@ def my_scores(db, a, exam):
     return {"title": f"ពិន្ទុ {a['subject']} ថ្នាក់ {a['class_name']} {exam['name']}",
             "file": f"scores_{a['class_name']}_{a['id']}_{exam['id']}", "landscape": False,
             "sections": [{"title": f"តារាងពិន្ទុមុខវិជ្ជា {a['subject']} ថ្នាក់ទី {a['class_name']}",
-                          "subtitle": f"{exam['name']} · ពិន្ទុពេញ {exam['max_score']:g} · គ្រូ {t['name'] if t else ''}",
+                          "subtitle": f"{exam['name']} · ពិន្ទុពេញ {_full_marks(parts, exam['max_score'])} · គ្រូ {t['name'] if t else ''}",
                           "header": ["ល.រ", "គោត្តនាម និងនាម", "ភេទ"] + parts,
                           "rows": rows, "widths": [6, 40, 8] + [18] * len(parts), "align_left": {1},
                           "signatures": [("បានឃើញ និងឯកភាព", "នាយកសាលា"),
@@ -196,7 +204,7 @@ def score_sheet(db, cls, exam):
     for r in rows:
         r.append(order.index(r[-1]) + 1 if r[-1] is not None else None)
     home = db.q1("SELECT name FROM teachers WHERE homeroom=?", (cls,))
-    sub = (f"{SCHOOL} · {exam['name']} · ពិន្ទុពេញ {exam['max_score']:g}"
+    sub = (f"{SCHOOL} · {exam['name']} · ពិន្ទុពេញ {_full_marks(cols, exam['max_score'])}"
            + (f" · គ្រូបន្ទុកថ្នាក់ {home['name']}" if home else "")
            + f" · មធ្យមភាគ = សរុប ÷ {n} មុខវិជ្ជាដែលមានពិន្ទុ")
     return {"title": f"តារាងពិន្ទុ ថ្នាក់ {cls} {exam['name']}", "file": f"scores_{cls}_{exam['id']}",

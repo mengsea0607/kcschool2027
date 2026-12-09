@@ -54,6 +54,15 @@ DEFAULT_SUBJECT_NAMES = dict(SUBJECT_NAMES)
 DEFAULT_SCORE_PARTS = {k: list(v) for k, v in SCORE_PARTS.items()}
 
 
+# Score columns whose full mark is 1.5x the exam's (exam out of 100 -> these out of 150).
+SCORE_MAX_FACTOR = {"គណិតវិទ្យា": 1.5, "អក្សរសាស្ត្រខ្មែរ": 1.5}
+
+
+def part_max(part, exam_max):
+    """Full mark of one score column: 150 for maths and Khmer literature, else the exam's."""
+    return exam_max * SCORE_MAX_FACTOR.get(part, 1)
+
+
 def score_parts(subject):
     """Score columns a teaching subject fills: 'ខ្មែរ' -> 3 columns, others -> itself."""
     return SCORE_PARTS.get(subject, [subject])
