@@ -49,6 +49,11 @@ SCORE_SUBJECTS = [
 SCORE_PARTS = {"ខ្មែរ": ["អក្សរសាស្ត្រខ្មែរ", "តែងសេចក្ដី", "សរសេរតាមអាន"]}
 
 
+# Built-in defaults; the live tables above are reloaded from the database (admins can edit).
+DEFAULT_SUBJECT_NAMES = dict(SUBJECT_NAMES)
+DEFAULT_SCORE_PARTS = {k: list(v) for k, v in SCORE_PARTS.items()}
+
+
 def score_parts(subject):
     """Score columns a teaching subject fills: 'ខ្មែរ' -> 3 columns, others -> itself."""
     return SCORE_PARTS.get(subject, [subject])

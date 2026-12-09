@@ -3,3 +3,4 @@ pg8000>=1.31
 fpdf2>=2.8
 uharfbuzz>=0.39
 segno>=1.6
+pypdf>=4.0

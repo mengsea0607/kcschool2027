@@ -3,11 +3,13 @@
   /start              welcome + button that opens the Mini App
   /start 123456       a teacher scanned their QR code -> link the account
   <student name>      a parent looks up a child's absences (month by month)
+  PDF / photo files   teachers and admins: collect files, then /combine -> one PDF
 """
 import calendar
 import datetime as dt
 import hashlib
 import hmac
+import io
 import re
 
 import _tg as tg
@@ -92,6 +94,84 @@ def find_students(db, text):
     return [s for s in everyone if q in _norm_name(s["name"])]
 
 
+# ---------------------------------------------------------------- combine PDF
+MAX_FILES = 30
+PDF_HELP = ("📎 បញ្ចូល PDF ជាឯកសារតែមួយ (សម្រាប់គ្រូ និងអ្នកគ្រប់គ្រង)\n"
+            "1️⃣ ផ្ញើឯកសារ PDF ឬរូបថត ទៅ bot តាមលំដាប់ដែលចង់បាន\n"
+            "2️⃣ ចុច «✅ បញ្ចូលគ្នា» ឬផ្ញើ /combine\n"
+            "🗑 /clear ដើម្បីលុបឯកសារដែលបានផ្ញើ")
+
+
+def _pdf_markup(n):
+    return {"inline_keyboard": [[{"text": f"✅ បញ្ចូលគ្នាជា PDF ({n})", "callback_data": "pdf:go"},
+                                 {"text": "🗑 លុបចោល", "callback_data": "pdf:clear"}]]}
+
+
+def _may_combine(app, user):
+    return bool(app.db.teacher_by_tg(user)) or user in app.admin_ids
+
+
+def combine_pdf(token, items):
+    """Telegram files (PDF pages / images, in order) -> one PDF (bytes, page count)."""
+    from PIL import Image
+    from pypdf import PdfReader, PdfWriter
+    w = PdfWriter()
+    for it in items:
+        data = tg.download(token, it["file_id"])
+        if it["kind"] == "image":
+            img = Image.open(io.BytesIO(data))
+            img = img.convert("RGB")
+            buf = io.BytesIO()
+            img.save(buf, "PDF", resolution=150)
+            data = buf.getvalue()
+        r = PdfReader(io.BytesIO(data))
+        if r.is_encrypted:
+            r.decrypt("")
+        for page in r.pages:
+            w.add_page(page)
+    out = io.BytesIO()
+    w.write(out)
+    return out.getvalue(), len(w.pages)
+
+
+def do_combine(app, chat, say):
+    items = app.db.pdf_list(chat)
+    if not items:
+        return say("📎 មិនទាន់មានឯកសារទេ។\n\n" + PDF_HELP)
+    say(f"⏳ កំពុងបញ្ចូល {len(items)} ឯកសារ…")
+    try:
+        data, pages = combine_pdf(app.bot_token, items)
+    except Exception as e:  # noqa: BLE001 - a broken/locked file
+        return say(f"❌ មិនអាចបញ្ចូលបានទេ ({type(e).__name__})។ ពិនិត្យថាឯកសារមិនខូច ឬមិនមានពាក្យសម្ងាត់។")
+    name = f"combined_{dt.datetime.now():%Y%m%d_%H%M}.pdf"
+    tg.send_document(app.bot_token, chat, name, data,
+                     caption=f"✅ PDF រួម {len(items)} ឯកសារ · {pages} ទំព័រ")
+    app.db.pdf_clear(chat)
+
+
+def receive_file(app, msg, chat, user, say):
+    if not _may_combine(app, user):
+        return say("មុខងារបញ្ចូល PDF សម្រាប់គ្រូ និងអ្នកគ្រប់គ្រងដែលបានចូលប្រើប៉ុណ្ណោះ។")
+    doc, photo = msg.get("document"), msg.get("photo")
+    if doc:
+        mime, name = doc.get("mime_type") or "", doc.get("file_name") or "file"
+        if mime == "application/pdf" or name.lower().endswith(".pdf"):
+            kind = "pdf"
+        elif mime.startswith("image/"):
+            kind = "image"
+        else:
+            return say("📎 ទទួលតែឯកសារ PDF ឬរូបភាពប៉ុណ្ណោះ។")
+        if (doc.get("file_size") or 0) > 20 * 1024 * 1024:
+            return say("📎 ឯកសារធំពេក (លើស 20MB)។")
+        file_id = doc["file_id"]
+    else:
+        kind, name, file_id = "image", "photo.jpg", photo[-1]["file_id"]
+    if len(app.db.pdf_list(chat)) >= MAX_FILES:
+        return say(f"📎 អាចបញ្ចូលបានច្រើនបំផុត {MAX_FILES} ឯកសារ។ ចុច ✅ បញ្ចូលគ្នា ជាមុនសិន។")
+    n = app.db.pdf_add(chat, file_id, name, kind)
+    say(f"📎 បានទទួល៖ {name}\nសរុប {n} ឯកសារ · ផ្ញើបន្ថែម ឬចុចប៊ូតុងខាងក្រោម", _pdf_markup(n))
+
+
 def handle(app, update, site_url, today):
     """app: api.App (db, bot_token). today: date in school time zone."""
     token, db = app.bot_token, app.db
@@ -99,6 +179,19 @@ def handle(app, update, site_url, today):
                                       "web_app": {"url": site_url}}]]} if site_url else None
 
     cb = update.get("callback_query")
+    if cb and (cb.get("data") or "").startswith("pdf:"):
+        tg.call(token, "answerCallbackQuery", callback_query_id=cb["id"])
+        chat = ((cb.get("message") or {}).get("chat") or {}).get("id")
+        user = (cb.get("from") or {}).get("id")
+        say = lambda t, markup=None: tg.call(token, "sendMessage", chat_id=chat, text=t,
+                                             **({"reply_markup": markup} if markup else {}))
+        if chat and _may_combine(app, user or chat):
+            if cb["data"] == "pdf:go":
+                do_combine(app, chat, say)
+            elif cb["data"] == "pdf:clear":
+                db.pdf_clear(chat)
+                say("🗑 បានលុបឯកសារទាំងអស់")
+        return
     if cb:
         m = re.fullmatch(r"m:(\d+):(\d{4}-\d{2}):([0-9a-f]{12})", cb.get("data") or "")
         msg = cb.get("message") or {}
@@ -116,7 +209,7 @@ def handle(app, update, site_url, today):
     chat = (msg.get("chat") or {}).get("id")
     user = (msg.get("from") or {}).get("id")
     text = (msg.get("text") or "").strip()
-    if not chat or not text or (msg.get("chat") or {}).get("type") not in (None, "private"):
+    if not chat or (msg.get("chat") or {}).get("type") not in (None, "private"):
         return
 
     def say(t, markup=None):
@@ -124,6 +217,18 @@ def handle(app, update, site_url, today):
         if markup:
             params["reply_markup"] = markup
         tg.call(token, "sendMessage", **params)
+
+    if msg.get("document") or msg.get("photo"):
+        return receive_file(app, msg, chat, user, say)
+    if not text:
+        return
+    if text.startswith("/combine"):
+        return do_combine(app, chat, say) if _may_combine(app, user) else say(PDF_HELP)
+    if text.startswith("/clear"):
+        db.pdf_clear(chat)
+        return say("🗑 បានលុបឯកសារទាំងអស់")
+    if text.startswith("/pdf"):
+        return say(PDF_HELP)
 
     if text.startswith("/start"):
         payload = text[6:].strip()
@@ -146,7 +251,7 @@ def handle(app, update, site_url, today):
         db.logout_teacher(t["id"])
         return say(f"🚪 {t['name']} បានចាកចេញ។ ស្កេន QR ឬវាយលេខកូដម្តងទៀត ដើម្បីចូលវិញ។")
     if text.startswith("/help"):
-        return say(HELP, open_app)
+        return say(HELP + ("\n\n" + PDF_HELP if _may_combine(app, user) else ""), open_app)
     if text.startswith("/"):
         return
 

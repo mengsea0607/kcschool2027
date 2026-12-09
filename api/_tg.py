@@ -51,3 +51,10 @@ def send_document(token, chat_id, filename, data, caption=None):
 def start_markup(webapp_url):
     return {"inline_keyboard": [[{"text": "📋 បើកកម្មវិធីអវត្តមាន & ពិន្ទុ",
                                   "web_app": {"url": webapp_url}}]]}
+
+
+def download(token, file_id):
+    """Bytes of a file a user sent to the bot (Telegram allows bots up to 20 MB)."""
+    path = call(token, "getFile", file_id=file_id)["file_path"]
+    with urllib.request.urlopen(f"https://api.telegram.org/file/bot{token}/{path}", timeout=60) as r:
+        return r.read()

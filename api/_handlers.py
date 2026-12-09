@@ -36,6 +36,14 @@ class App:
         self.admin_ids = set(admin_ids)
         self.dev_user = dev_user      # {"id":..} - local testing only
         self.start_link = None        # code -> "https://t.me/<bot>?start=<code>" (set by index.py)
+        self.notify = None            # (telegram chat id, text) -> None (set by index.py)
+
+    def tell(self, chat_id, text):
+        if self.notify and chat_id:
+            try:
+                self.notify(chat_id, text)
+            except Exception:  # noqa: BLE001 - a notification must never break the request
+                pass
 
 
 def today():
@@ -79,7 +87,9 @@ class Ctx:
         self.app, self.db, self.user = app, app.db, user
         self.tg = user["id"]
         self.teacher = self.db.teacher_by_tg(self.tg)
-        self.is_admin = self.tg in app.admin_ids or bool(
+        self.super_admin = self.tg in app.admin_ids           # ADMIN_IDS (Vercel setting)
+        self.admin_off = self.super_admin and self.tg in set(self.db.meta_get("admin_off", []))
+        self.is_admin = (self.super_admin and not self.admin_off) or bool(
             self.teacher and self.teacher["role"] in ADMIN_ROLES)
 
     @property
@@ -91,13 +101,13 @@ class Ctx:
         return self.is_admin or bool(self.teacher and self.db.can_mark_class(self.teacher["id"], cls))
 
     def can_mark(self, lesson, cls):
-        """May record attendance for this timetable lesson: admins always; the homeroom
-        teacher for their own class; any other teacher only for their own lesson."""
+        """May record attendance for this timetable lesson: admins always; every teacher
+        (homeroom teachers too) only for their own lessons."""
         if self.is_admin:
             return True
         if not self.teacher or not lesson:
             return False
-        return self.homeroom == cls or lesson["teacher_id"] == self.teacher["id"]
+        return lesson["teacher_id"] == self.teacher["id"]
 
 
 # ---------------------------------------------------------------- helpers
@@ -182,6 +192,8 @@ def h_me(ctx, q, b):
     return Resp(200, {
         "user": ctx.user, "teacher": person(ctx.teacher) if ctx.teacher else None,
         "is_admin": ctx.is_admin, "homeroom": ctx.homeroom, "classes": classes,
+        "super_admin": ctx.super_admin, "admin_off": ctx.admin_off,
+        "pending_leaves": len(db.leaves(status="pending")) if ctx.is_admin else 0,
         "all_classes": [c["name"] for c in db.classes()], "assignments": assignments,
         "my_day": my_day, "weekday": wd, "weekday_name": WEEKDAYS.get(wd, "អាទិត្យ"),
         "exams": [{"id": e["id"], "name": e["name"], "max": e["max_score"]} for e in db.exams()],
@@ -200,9 +212,25 @@ def h_link(ctx, q, b):
 
 
 def h_logout(ctx, q, b):
-    if not ctx.teacher:
-        return err(400, "មិនទាន់ចូលជាគ្រូទេ")
-    ctx.db.logout_teacher(ctx.teacher["id"])
+    """Teachers sign out of their teacher account; ADMIN_IDS admins switch admin rights off
+    for this Telegram account until they sign in again."""
+    if not ctx.teacher and not (ctx.super_admin and not ctx.admin_off):
+        return err(400, "មិនទាន់ចូលទេ")
+    if ctx.teacher:
+        ctx.db.logout_teacher(ctx.teacher["id"])
+    if ctx.super_admin:
+        off = set(ctx.db.meta_get("admin_off", []))
+        off.add(ctx.tg)
+        ctx.db.meta_set("admin_off", sorted(off))
+    return Resp(200, {"ok": True})
+
+
+def h_admin_login(ctx, q, b):
+    if not ctx.super_admin:
+        return err(403, "គណនី Telegram នេះមិនមែនជាអ្នកគ្រប់គ្រងទេ")
+    off = set(ctx.db.meta_get("admin_off", []))
+    off.discard(ctx.tg)
+    ctx.db.meta_set("admin_off", sorted(off))
     return Resp(200, {"ok": True})
 
 
@@ -226,21 +254,18 @@ def h_self_att(ctx, q, b):
 
 
 def h_lessons(ctx, q, b):
-    """Lessons of a day: ?class=7A -> that class's timetable; else my lessons (+ homeroom)."""
+    """Lessons of a day: ?class=7A (admins) -> that class's timetable; else my own lessons."""
     d, e = parse_date(q.get("date") or today().isoformat(), ctx, writing=False)
     if e:
         return e
     wd, iso = d.isoweekday(), d.isoformat()
     cls = q.get("class")
     if cls:
-        if not (ctx.is_admin or cls == ctx.homeroom):     # teachers: only their own lessons
+        if not ctx.is_admin:                     # teachers: only their own lessons
             return err(403, "មិនមានសិទ្ធិ")
         rows = ctx.db.class_lessons(cls, wd)
     elif ctx.teacher:
         rows = list(ctx.db.teacher_lessons(ctx.teacher["id"], wd))
-        if ctx.homeroom:
-            mine = {r["period"] for r in rows if r["class_name"] == ctx.homeroom}
-            rows += [r for r in ctx.db.class_lessons(ctx.homeroom, wd) if r["period"] not in mine]
     else:
         rows = []
     taken = ctx.db.taken_periods(iso)
@@ -479,7 +504,7 @@ XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
 
 def h_report_file(ctx, q, b):
-    """?kind=daily|monthly|class|scores|qr &fmt=xlsx|pdf  (+date / ym / class / exam)"""
+    """?kind=daily|monthly|class|scores|myscores|qr &fmt=xlsx|pdf  (+date / ym / class / exam / aid)"""
     kind, fmt = q.get("kind"), q.get("fmt", "xlsx")
     if fmt not in ("xlsx", "pdf"):
         return err(400, "ទម្រង់មិនត្រឹមត្រូវ")
@@ -490,7 +515,16 @@ def h_report_file(ctx, q, b):
         d, e = parse_date(q.get("date") or today().isoformat(), ctx, writing=False)
         if e:
             return e
-        rep = reports.daily(db, d)
+        cls = q.get("class") or None
+        if cls and not any(c["name"] == cls for c in db.classes()):
+            return err(404, "រកមិនឃើញថ្នាក់")
+        rep = reports.daily(db, d, cls)
+    elif kind == "myscores":
+        a = _own_assignment(ctx, q.get("aid"))
+        e = db.exam(int(q.get("exam") or 0))
+        if not a or not e:
+            return err(403, "មិនមានសិទ្ធិ")
+        rep = reports.my_scores(db, a, e)
     elif kind == "monthly":
         if not ctx.is_admin:
             return err(403, "សម្រាប់អ្នកគ្រប់គ្រង")
@@ -572,10 +606,310 @@ def h_exam(ctx, q, b):
     return Resp(200, {"ok": True})
 
 
+# ---------------------------------------------------------------- leave requests
+LEAVE_LABEL = {"pending": "⏳ រង់ចាំ", "approved": "✅ អនុម័ត", "rejected": "❌ បដិសេធ"}
+
+
+def _leave_json(r):
+    return {"id": r["id"], "teacher": r["teacher"], "from": r["date_from"], "to": r["date_to"],
+            "reason": r["reason"], "status": r["status"], "note": r["note"], "created": r["created_at"]}
+
+
+def _admin_chats(ctx):
+    ids = {t["tg_id"] for t in ctx.db.all_teachers() if t["tg_id"] and t["role"] in ADMIN_ROLES}
+    off = set(ctx.db.meta_get("admin_off", []))
+    return ids | {x for x in ctx.app.admin_ids if x not in off}
+
+
+def h_leave_list(ctx, q, b):
+    if q.get("all") == "1":
+        if not ctx.is_admin:
+            return err(403, "សម្រាប់អ្នកគ្រប់គ្រង")
+        rows = ctx.db.leaves()
+    elif ctx.teacher:
+        rows = ctx.db.leaves(tid=ctx.teacher["id"])
+    else:
+        return err(403, "សម្រាប់គ្រូ")
+    return Resp(200, {"leaves": [_leave_json(r) for r in rows]})
+
+
+def h_leave_add(ctx, q, b):
+    if not ctx.teacher:
+        return err(403, "សម្រាប់គ្រូ")
+    try:
+        a, z = dt.date.fromisoformat(b.get("from")), dt.date.fromisoformat(b.get("to") or b.get("from"))
+    except (TypeError, ValueError):
+        return err(400, "កាលបរិច្ឆេទមិនត្រឹមត្រូវ")
+    reason = str(b.get("reason") or "").strip()
+    if not reason:
+        return err(400, "សូមសរសេរមូលហេតុ")
+    if z < a or (z - a).days > 60 or a < today() - dt.timedelta(days=EDIT_WINDOW_DAYS):
+        return err(400, "ចន្លោះថ្ងៃមិនត្រឹមត្រូវ")
+    lid = ctx.db.add_leave(ctx.teacher["id"], a.isoformat(), z.isoformat(), reason[:500])
+    days = f"{a:%d/%m/%Y}" + (f" ដល់ {z:%d/%m/%Y}" if z != a else "")
+    for chat in _admin_chats(ctx):
+        ctx.app.tell(chat, f"📝 សំណើសុំច្បាប់ថ្មី\n👩‍🏫 {ctx.teacher['name']}\n📅 {days}\n💬 {reason[:500]}\n\n"
+                           "បើក Mini App → ⋯ ផ្សេងៗ → ✅ អនុម័តច្បាប់")
+    return Resp(200, {"ok": True, "id": lid})
+
+
+def h_leave_cancel(ctx, q, b):
+    if not ctx.teacher or not ctx.db.cancel_leave(int(b.get("id") or 0), ctx.teacher["id"]):
+        return err(400, "មិនអាចលុបបានទេ")
+    return Resp(200, {"ok": True})
+
+
+def h_leave_decide(ctx, q, b):
+    if not ctx.is_admin:
+        return err(403, "សម្រាប់អ្នកគ្រប់គ្រង")
+    lv = ctx.db.leave(int(b.get("id") or 0))
+    if not lv:
+        return err(404, "រកមិនឃើញ")
+    if lv["status"] != "pending":
+        return err(409, "សំណើនេះបានសម្រេចរួចហើយ")
+    approve = bool(b.get("approve"))
+    note = str(b.get("note") or "").strip()[:300] or None
+    ctx.db.decide_leave(lv["id"], approve, ctx.tg, note)
+    days = lv["date_from"] + ("" if lv["date_to"] == lv["date_from"] else f" ដល់ {lv['date_to']}")
+    ctx.app.tell(lv["tg_id"], ("✅ សំណើសុំច្បាប់របស់អ្នកត្រូវបានអនុម័ត" if approve else
+                               "❌ សំណើសុំច្បាប់របស់អ្នកត្រូវបានបដិសេធ") + f"\n📅 {days}"
+                              + (f"\n💬 {note}" if note else ""))
+    return Resp(200, {"ok": True})
+
+
+# ---------------------------------------------------------------- admin: data management
+def _admin_only(ctx):
+    return None if ctx.is_admin else err(403, "សម្រាប់អ្នកគ្រប់គ្រង")
+
+
+def _clean(v, n=100):
+    return re.sub(r"\s+", " ", str(v or "")).strip()[:n]
+
+
+def _class_name(v):
+    v = _clean(v, 10).upper().replace(" ", "")
+    return v if re.fullmatch(r"\d{1,2}[A-Z]{1,2}", v) else None
+
+
+def h_data_students(ctx, q, b):
+    if (e := _admin_only(ctx)):
+        return e
+    cls = q.get("class", "")
+    return Resp(200, {"class": cls, "students": [
+        {"id": s["id"], "no": s["no"], "name": s["name"], "sex": s["sex"], "code": s["code"]}
+        for s in ctx.db.students(cls)]})
+
+
+def h_data_student_save(ctx, q, b):
+    if (e := _admin_only(ctx)):
+        return e
+    cls, name = _class_name(b.get("class")), _clean(b.get("name"))
+    if not cls or not name:
+        return err(400, "សូមបញ្ចូលថ្នាក់ (ឧ. 7A) និងឈ្មោះ")
+    no = int(b["no"]) if str(b.get("no") or "").strip() else None
+    sex = _clean(b.get("sex"), 3) or None
+    if sex and sex not in ("ប", "ស"):
+        return err(400, "ភេទ៖ ប ឬ ស")
+    sid, why = ctx.db.save_student(int(b.get("id") or 0) or None, cls, no, name, sex,
+                                   _clean(b.get("code"), 20) or None)
+    if why == "duplicate":
+        return err(409, "មានសិស្សឈ្មោះនេះក្នុងថ្នាក់នេះរួចហើយ")
+    if why:
+        return err(404, "រកមិនឃើញ")
+    return Resp(200, {"ok": True, "id": sid})
+
+
+def h_data_student_delete(ctx, q, b):
+    if (e := _admin_only(ctx)):
+        return e
+    ctx.db.delete_student(int(b.get("id") or 0))
+    return Resp(200, {"ok": True})
+
+
+def h_data_teachers(ctx, q, b):
+    if (e := _admin_only(ctx)):
+        return e
+    codes = {}
+    for r in ctx.db.q("SELECT teacher_id, code FROM teacher_codes"):
+        codes.setdefault(r["teacher_id"], []).append(r["code"])
+    subj = {}
+    for r in ctx.db.q("SELECT DISTINCT teacher_id, subject, class_name FROM assignments ORDER BY class_name"):
+        subj.setdefault(r["teacher_id"], []).append(f"{r['subject']} {r['class_name']}")
+    return Resp(200, {"roles": sorted(ADMIN_ROLES), "teachers": [
+        {"id": t["id"], "name": t["name"], "role": t["role"], "homeroom": t["homeroom"], "sex": t["sex"],
+         "ord": t["ord"],
+         "linked": bool(t["tg_id"]), "admin": t["role"] in ADMIN_ROLES,
+         "codes": sorted(codes.get(t["id"], [])), "teaches": subj.get(t["id"], [])}
+        for t in ctx.db.all_teachers()]})
+
+
+def h_data_teacher_save(ctx, q, b):
+    if (e := _admin_only(ctx)):
+        return e
+    name = _clean(b.get("name"))
+    if not name:
+        return err(400, "សូមបញ្ចូលឈ្មោះ")
+    home = b.get("homeroom")
+    home = _class_name(home) if home else None
+    if b.get("homeroom") and not home:
+        return err(400, "ថ្នាក់បន្ទុកមិនត្រឹមត្រូវ (ឧ. 7A)")
+    sex = _clean(b.get("sex"), 3) or None
+    ord_ = int(b["ord"]) if str(b.get("ord") or "").strip() else None
+    tid, why = ctx.db.save_teacher(int(b.get("id") or 0) or None, name, _clean(b.get("role"), 40),
+                                   home, sex, ord_)
+    if why:
+        return err(409, "មានគ្រូឈ្មោះនេះរួចហើយ")
+    return Resp(200, {"ok": True, "id": tid})
+
+
+def h_data_teacher_delete(ctx, q, b):
+    if (e := _admin_only(ctx)):
+        return e
+    t = ctx.db.teacher(int(b.get("id") or 0))
+    if t and t["tg_id"] == ctx.tg:
+        return err(400, "មិនអាចលុបគណនីខ្លួនឯងបានទេ")
+    ctx.db.delete_teacher(int(b.get("id") or 0))
+    return Resp(200, {"ok": True})
+
+
+def h_data_cell(ctx, q, b):
+    """Edit one timetable cell: {class, weekday, period, code (subject code, '' = empty), teacher_id}."""
+    if (e := _admin_only(ctx)):
+        return e
+    cls = _class_name(b.get("class"))
+    wd, p = int(b.get("weekday")), int(b.get("period"))
+    code = _clean(b.get("code"), 10).lower()
+    if not cls or wd not in WEEKDAYS or p not in PERIOD_TIME or (code and code not in ie.SUBJECT_NAMES):
+        return err(400, "ទិន្នន័យមិនត្រឹមត្រូវ")
+    tid = int(b.get("teacher_id") or 0) or None
+    if tid and not ctx.db.teacher(tid):
+        return err(404, "រកមិនឃើញគ្រូ")
+    with ctx.db.conn() as c:
+        ctx.db.ensure_class(c, cls)
+    ctx.db.set_cell(cls, wd, p, code, tid)
+    return Resp(200, {"ok": True})
+
+
+def h_data_subjects(ctx, q, b):
+    if (e := _admin_only(ctx)):
+        return e
+    return Resp(200, {"subjects": [{"code": r["code"], "name": r["name"], "parts": (r["parts"] or r["name"]).split("|"),
+                                    "ord": r["ord"], "core": r["core"]} for r in ctx.db.subjects()]})
+
+
+def h_data_subject_save(ctx, q, b):
+    if (e := _admin_only(ctx)):
+        return e
+    code = _clean(b.get("code"), 10).lower()
+    name = _clean(b.get("name"), 60)
+    if not re.fullmatch(r"[a-z]{1,6}", code) or not name:
+        return err(400, "កូដ (អក្សរឡាតាំង ឧ. m, lap) និងឈ្មោះមុខវិជ្ជា ត្រូវតែមាន")
+    parts = [x for x in (_clean(p, 60) for p in (b.get("parts") or [])) if x] or [name]
+    ctx.db.save_subject(code, name, parts, int(b.get("ord") or 100), bool(b.get("core", True)))
+    return Resp(200, {"ok": True})
+
+
+def h_data_subject_delete(ctx, q, b):
+    if (e := _admin_only(ctx)):
+        return e
+    code = _clean(b.get("code"), 10).lower()
+    if ctx.db.q1("SELECT 1 FROM schedule WHERE code=? OR code LIKE ?", (code, code + "%")) and \
+            any(re.match(r"[a-z]+", r["code"]).group(0) == code
+                for r in ctx.db.q("SELECT DISTINCT code FROM schedule WHERE code LIKE ?", (code + "%",))):
+        return err(409, "មុខវិជ្ជានេះនៅប្រើក្នុងកាលវិភាគ")
+    ctx.db.delete_subject(code)
+    return Resp(200, {"ok": True})
+
+
+def h_data_periods(ctx, q, b):
+    if (e := _admin_only(ctx)):
+        return e
+    times = {}
+    for k, v in (b.get("times") or {}).items():
+        v = _clean(v, 20).replace(" ", "")
+        if int(k) not in PERIOD_TIME or not re.fullmatch(r"\d{1,2}:\d{2}-\d{1,2}:\d{2}", v):
+            return err(400, f"ម៉ោង {k}៖ ទម្រង់ត្រូវជា 7:00-8:00")
+        times[int(k)] = v
+    ctx.db.save_period_times({**PERIOD_TIME, **times})
+    return Resp(200, {"ok": True, "period_time": PERIOD_TIME})
+
+
+def h_data_import(ctx, q, b):
+    """{kind: students|teachers|schedule, file: base64 .xlsx} - same layouts as the school's
+    original Excel files (students: ministry list or a simple ថ្នាក់/ល.រ/ឈ្មោះ/ភេទ sheet)."""
+    if (e := _admin_only(ctx)):
+        return e
+    import base64
+    import io as _io
+    kind = b.get("kind")
+    try:
+        data = base64.b64decode(b.get("file") or "")
+        buf = lambda: _io.BytesIO(data)
+        db = ctx.db
+        if kind == "students":
+            rows, warnings = ie.read_ministry_students(buf())
+            if not rows:
+                rows, warnings = ie.read_students_file(data, b.get("filename") or "x.xlsx"), []
+            with db.conn() as c:
+                for cls in {r[0] for r in rows}:
+                    db.ensure_class(c, cls)
+            added, skipped = db.add_students(rows)
+            return Resp(200, {"ok": True, "message": f"បានបន្ថែមសិស្ស {added} នាក់ · រំលង {skipped} (មានរួច)",
+                              "warnings": warnings[:20]})
+        if kind == "teachers":
+            parsed = ie.parse_workbook(buf())
+            if not parsed["teachers"]:
+                return err(400, "រកមិនឃើញគ្រូក្នុងឯកសារ (ទម្រង់បំណែងចែកភារកិច្ច)")
+            entries = db.schedule_entries()
+            manual = db.q("SELECT class_name, weekday, period, teacher_id FROM schedule "
+                          "WHERE code ~ '^[a-z]+$' AND teacher_id IS NOT NULL")   # edited in the app
+            db.seed_from_excel(parsed)
+            db.seed_schedule(entries)                       # re-link the timetable to teachers
+            with db.conn() as c:
+                for r in manual:
+                    c.execute("UPDATE schedule SET teacher_id=? WHERE class_name=? AND weekday=? AND period=?",
+                              (r["teacher_id"], r["class_name"], r["weekday"], r["period"]))
+            res = {"unresolved": db.q("SELECT 1 FROM schedule WHERE teacher_id IS NULL")}
+            return Resp(200, {"ok": True, "message": f"បានធ្វើបច្ចុប្បន្នភាពគ្រូ {len(parsed['teachers'])} នាក់ · "
+                                                     f"កាលវិភាគរកមិនឃើញគ្រូ {len(res['unresolved'])} ក្រឡា"})
+        if kind == "schedule":
+            entries = ie.parse_schedule(buf())
+            if not entries:
+                return err(400, "រកមិនឃើញកាលវិភាគក្នុងឯកសារ")
+            res = db.seed_schedule(entries)
+            return Resp(200, {"ok": True, "message": f"បាននាំចូលកាលវិភាគ {len(entries)} ក្រឡា · "
+                                                     f"រកមិនឃើញគ្រូ {len(res['unresolved'])} ក្រឡា"})
+    except (ValueError, KeyError, IndexError, TypeError, OSError) as ex:
+        return err(400, f"មិនអាចអានឯកសារបានទេ៖ {type(ex).__name__}")
+    except Exception as ex:  # noqa: BLE001 - openpyxl raises many kinds on bad files
+        if "zip" in type(ex).__name__.lower() or "Invalid" in type(ex).__name__:
+            return err(400, "ឯកសារមិនមែនជា Excel (.xlsx) ទេ")
+        raise
+    return err(400, "ប្រភេទនាំចូលមិនត្រឹមត្រូវ")
+
+
+
 ROUTES = {
     ("GET", "/api/me"): h_me,
     ("POST", "/api/link"): h_link,
     ("POST", "/api/logout"): h_logout,
+    ("POST", "/api/admin/login"): h_admin_login,
+    ("GET", "/api/leave"): h_leave_list,
+    ("POST", "/api/leave"): h_leave_add,
+    ("POST", "/api/leave/cancel"): h_leave_cancel,
+    ("POST", "/api/leave/decide"): h_leave_decide,
+    ("GET", "/api/data/students"): h_data_students,
+    ("POST", "/api/data/student"): h_data_student_save,
+    ("POST", "/api/data/student/delete"): h_data_student_delete,
+    ("GET", "/api/data/teachers"): h_data_teachers,
+    ("POST", "/api/data/teacher"): h_data_teacher_save,
+    ("POST", "/api/data/teacher/delete"): h_data_teacher_delete,
+    ("POST", "/api/data/cell"): h_data_cell,
+    ("GET", "/api/data/subjects"): h_data_subjects,
+    ("POST", "/api/data/subject"): h_data_subject_save,
+    ("POST", "/api/data/subject/delete"): h_data_subject_delete,
+    ("POST", "/api/data/periods"): h_data_periods,
+    ("POST", "/api/data/import"): h_data_import,
     ("POST", "/api/att/self"): h_self_att,
     ("GET", "/api/att/lessons"): h_lessons,
     ("GET", "/api/att/students"): h_att_students_get,
@@ -604,6 +938,7 @@ def handle(app, method, path, query, body, init_data):
         user = app.dev_user
     if user is None:
         return err(401, "សូមបើកតាម Telegram")
+    app.db.load_settings()
     try:
         return fn(Ctx(app, user), query or {}, body or {})
     except (ValueError, TypeError, KeyError):

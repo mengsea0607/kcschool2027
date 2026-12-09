@@ -78,6 +78,13 @@ def open_db():
         db.seed_from_excel(_excel.parse_workbook(os.path.join(DATA, "teachers.xlsx")))
     if not db.has_schedule():
         db.seed_schedule(_excel.parse_schedule(os.path.join(DATA, "schedule.xlsx")))
+    if not db.meta_get("staff_list_v1"):           # data/staff.csv: sex, job, order on the sheet
+        import csv
+        with open(os.path.join(DATA, "staff.csv"), encoding="utf-8") as f:
+            rows = [(int(r["ល.រ"]), r["ឈ្មោះ"].strip(), r["ភេទ"].strip(), r["តួនាទី"].strip())
+                    for r in csv.DictReader(f)]
+        db.apply_staff_list(rows)
+        db.meta_set("staff_list_v1", True)
     if db.student_count() == 0:
         rows, _warnings = _excel.read_ministry_students(os.path.join(DATA, "students.xlsx"))
         db.add_students(rows)
@@ -93,6 +100,7 @@ def get_app():
                     raise RuntimeError("BOT_TOKEN is not set")
                 app_ = api.App(open_db(), bot_token(), admin_ids())
                 app_.start_link = start_link
+                app_.notify = lambda chat, text: tg.call(bot_token(), "sendMessage", chat_id=chat, text=text)
                 _app = app_
     return _app
 
@@ -128,6 +136,8 @@ def ensure_webhook(force=False):
         tg.call(bot_token(), "setMyCommands", commands=[
             {"command": "start", "description": "បើកកម្មវិធី"},
             {"command": "help", "description": "របៀបស្វែងរកអវត្តមានសិស្ស"},
+            {"command": "combine", "description": "បញ្ចូល PDF/រូបថតដែលបានផ្ញើ ជា PDF តែមួយ"},
+            {"command": "pdf", "description": "របៀបបញ្ចូល PDF"},
             {"command": "logout", "description": "គ្រូចាកចេញពីគណនី"}])
         tg.call(bot_token(), "setChatMenuButton", menu_button={
             "type": "web_app", "text": "📋 កម្មវិធី", "web_app": {"url": site_url()}})

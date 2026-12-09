@@ -5,7 +5,9 @@ session (periods 5-8, 1-5pm) according to the timetable; Saturday has periods 1-
 only. Attendance is recorded per class x date x session.
 """
 import datetime as dt
+import json
 import os
+import re
 import secrets
 import ssl
 import threading
@@ -32,7 +34,9 @@ MONTHS = ["", "មករា", "កុម្ភៈ", "មីនា", "មេស�
 # score periods: 12 monthly exams + 2 semesters, in this order
 EXAMS = [(f"ខែ{m}", 100, i) for i, m in enumerate(MONTHS[1:], 1)] + [
     ("ឆមាសទី១", 100, 13), ("ឆមាសទី២", 100, 14)]
-DATA_VERSION = "2"
+DATA_VERSION = "3"
+DEFAULT_PERIOD_TIME = dict(PERIOD_TIME)
+SETTINGS_TTL = 30                     # seconds between reloads of subjects / period times
 
 
 def session_of(period):
@@ -74,6 +78,18 @@ CREATE TABLE IF NOT EXISTS lessons_taken(
   subject TEXT, teacher_id INTEGER, taken_by BIGINT, taken_at TEXT,
   PRIMARY KEY(date, period, class_name));
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS leave_requests(
+  id SERIAL PRIMARY KEY, teacher_id INTEGER NOT NULL, date_from TEXT NOT NULL, date_to TEXT NOT NULL,
+  reason TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', created_at TEXT,
+  decided_by BIGINT, decided_at TEXT, note TEXT);
+CREATE TABLE IF NOT EXISTS subjects(
+  code TEXT PRIMARY KEY, name TEXT NOT NULL, parts TEXT, ord INTEGER DEFAULT 100,
+  core BOOLEAN DEFAULT TRUE);
+CREATE TABLE IF NOT EXISTS pdf_queue(
+  id SERIAL PRIMARY KEY, chat_id BIGINT NOT NULL, file_id TEXT NOT NULL, name TEXT, kind TEXT,
+  added TEXT);
+ALTER TABLE teachers ADD COLUMN IF NOT EXISTS sex TEXT;
+ALTER TABLE teachers ADD COLUMN IF NOT EXISTS ord INTEGER;
 CREATE TABLE IF NOT EXISTS teacher_lesson_att(
   date TEXT NOT NULL, period INTEGER NOT NULL, teacher_id INTEGER NOT NULL, class_name TEXT,
   status TEXT NOT NULL, updated_at TEXT, PRIMARY KEY(date, period, teacher_id));
@@ -174,6 +190,78 @@ class DB:
                 self._migrate(c)
                 c.execute("INSERT INTO meta VALUES('version',?) ON CONFLICT(key) DO UPDATE "
                           "SET value=excluded.value", (DATA_VERSION,))
+            if not c.execute("SELECT 1 FROM subjects").fetchone():
+                self._seed_subjects(c)
+        self._settings_at = 0
+        self.load_settings()
+
+    @staticmethod
+    def _seed_subjects(c):
+        """Subjects table from the built-in defaults (code prefix -> name, score columns)."""
+        order = {name: i for i, name in enumerate(ie.SCORE_SUBJECTS)}
+        for code, name in ie.DEFAULT_SUBJECT_NAMES.items():
+            parts = ie.DEFAULT_SCORE_PARTS.get(name, [name])
+            ord_ = min(order.get(p, 100) for p in parts)
+            c.execute("INSERT INTO subjects(code,name,parts,ord,core) VALUES(?,?,?,?,?) "
+                      "ON CONFLICT(code) DO NOTHING",
+                      (code.lower(), name, "|".join(parts), ord_, ord_ < 100))
+
+    # ------------------------------------------------------------ settings (admin-editable)
+    def load_settings(self, force=False):
+        """Subjects and period times live in the database (editable by admins). They are
+        copied into the module-level tables every SETTINGS_TTL seconds."""
+        if not force and time.time() - self._settings_at < SETTINGS_TTL:
+            return
+        subs = self.q("SELECT * FROM subjects ORDER BY ord, code")
+        if subs:
+            ie.SUBJECT_NAMES.clear()
+            ie.SUBJECT_NAMES.update({r["code"]: r["name"] for r in subs})
+            ie.SCORE_PARTS.clear()
+            ie.SCORE_PARTS.update({r["name"]: (r["parts"] or r["name"]).split("|") for r in subs})
+            ie.SCORE_SUBJECTS[:] = [p for r in subs if r["core"]
+                                    for p in (r["parts"] or r["name"]).split("|")]
+        row = self.q1("SELECT value FROM meta WHERE key='period_time'")
+        PERIOD_TIME.clear()
+        PERIOD_TIME.update(DEFAULT_PERIOD_TIME)
+        if row:
+            PERIOD_TIME.update({int(k): v for k, v in json.loads(row["value"]).items()})
+        self._settings_at = time.time()
+
+    def subjects(self):
+        return self.q("SELECT * FROM subjects ORDER BY ord, code")
+
+    def save_subject(self, code, name, parts, ord_, core):
+        with self.conn() as c:
+            c.execute("INSERT INTO subjects(code,name,parts,ord,core) VALUES(?,?,?,?,?) "
+                      "ON CONFLICT(code) DO UPDATE SET name=excluded.name, parts=excluded.parts, "
+                      "ord=excluded.ord, core=excluded.core", (code, name, "|".join(parts), ord_, core))
+            # timetable cells and teaching assignments with this code get the new name
+            like = code + "%"
+            for table in ("schedule", "assignments"):
+                for r in c.execute(f"SELECT DISTINCT code FROM {table} WHERE code LIKE ?", (like,)).fetchall():
+                    if re.match(r"[a-z]+", r["code"]).group(0) == code:
+                        c.execute(f"UPDATE {table} SET subject=? WHERE code=?", (name, r["code"]))
+        self.load_settings(force=True)
+
+    def delete_subject(self, code):
+        with self.conn() as c:
+            c.execute("DELETE FROM subjects WHERE code=?", (code,))
+        self.load_settings(force=True)
+
+    def save_period_times(self, times):
+        with self.conn() as c:
+            c.execute("INSERT INTO meta VALUES('period_time',?) ON CONFLICT(key) DO UPDATE "
+                      "SET value=excluded.value", (json.dumps({str(k): v for k, v in times.items()}),))
+        self.load_settings(force=True)
+
+    def meta_get(self, key, default=None):
+        row = self.q1("SELECT value FROM meta WHERE key=?", (key,))
+        return json.loads(row["value"]) if row else default
+
+    def meta_set(self, key, value):
+        with self.conn() as c:
+            c.execute("INSERT INTO meta VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                      (key, json.dumps(value)))
 
     @staticmethod
     def _migrate(c):
@@ -332,6 +420,25 @@ class DB:
 
     def all_teachers(self):
         return self.q("SELECT * FROM teachers ORDER BY id")
+
+    def apply_staff_list(self, rows):
+        """Official staff list (order, name, sex, job - the school's attendance sheet):
+        fills sex / order / non-teaching job of matching teachers and adds missing staff."""
+        from difflib import SequenceMatcher
+        norm = lambda s: re.sub(r"\s+", "", s or "")
+        teachers = {t["id"]: t for t in self.all_teachers()}
+        with self.conn() as c:
+            for ord_, name, sex, role in rows:
+                best = max(teachers.values(), key=lambda t: SequenceMatcher(None, norm(t["name"]), norm(name)).ratio(),
+                           default=None)
+                if best and SequenceMatcher(None, norm(best["name"]), norm(name)).ratio() >= 0.8:
+                    c.execute("UPDATE teachers SET sex=COALESCE(sex, ?), ord=COALESCE(ord, ?), "
+                              "role=CASE WHEN COALESCE(role,'')='' AND ?<>'បង្រៀន' THEN ? ELSE role END WHERE id=?",
+                              (sex, ord_, role, role, best["id"]))
+                    teachers.pop(best["id"])
+                elif not c.execute("SELECT 1 FROM teachers WHERE name=?", (name,)).fetchone():
+                    c.execute("INSERT INTO teachers(name,role,sex,ord,link_code) VALUES(?,?,?,?,?)",
+                              (name, "" if role == "បង្រៀន" else role, sex, ord_, self._new_code(c)))
 
     # ------------------------------------------------------------- classes
     def classes(self):
@@ -680,3 +787,165 @@ class DB:
                 extra.add(r["subject"])
         cols += sorted(extra)
         return cols, [(s, per.get(s["id"], {})) for s in self.students(cls)]
+
+    # --------------------------------------------------------------- admin: data management
+    def ensure_class(self, c, name):
+        if not c.execute("SELECT 1 FROM classes WHERE name=?", (name,)).fetchone():
+            c.execute("INSERT INTO classes(name,grade) VALUES(?,?)", (name, ie.class_grade(name)))
+
+    def save_student(self, sid, cls, no, name, sex, code):
+        with self.conn() as c:
+            self.ensure_class(c, cls)
+            dup = c.execute("SELECT id FROM students WHERE class_name=? AND name=? AND id<>?",
+                            (cls, name, sid or 0)).fetchone()
+            if dup:
+                return None, "duplicate"
+            if no is None:
+                no = c.execute("SELECT COALESCE(MAX(no),0)+1 m FROM students WHERE class_name=?",
+                               (cls,)).fetchone()["m"]
+            if sid:
+                if not c.execute("SELECT 1 FROM students WHERE id=?", (sid,)).fetchone():
+                    return None, "not_found"
+                c.execute("UPDATE students SET class_name=?, no=?, name=?, sex=?, code=? WHERE id=?",
+                          (cls, no, name, sex, code, sid))
+            else:
+                sid = c.execute("INSERT INTO students(class_name,no,name,sex,code) VALUES(?,?,?,?,?) "
+                                "RETURNING id", (cls, no, name, sex, code)).fetchone()["id"]
+        return sid, None
+
+    def delete_student(self, sid):
+        with self.conn() as c:
+            for t in ("lesson_att", "scores"):
+                c.execute(f"DELETE FROM {t} WHERE student_id=?", (sid,))
+            c.execute("DELETE FROM students WHERE id=?", (sid,))
+
+    def save_teacher(self, tid, name, role, homeroom, sex, ord_=None):
+        with self.conn() as c:
+            if homeroom:
+                self.ensure_class(c, homeroom)
+            if c.execute("SELECT 1 FROM teachers WHERE name=? AND id<>?", (name, tid or 0)).fetchone():
+                return None, "duplicate"
+            if tid:
+                c.execute("UPDATE teachers SET name=?, role=?, homeroom=?, sex=?, ord=? WHERE id=?",
+                          (name, role, homeroom, sex, ord_, tid))
+            else:
+                tid = c.execute("INSERT INTO teachers(name,role,homeroom,sex,ord,link_code) VALUES(?,?,?,?,?,?) "
+                                "RETURNING id", (name, role, homeroom, sex, ord_, self._new_code(c))).fetchone()["id"]
+        return tid, None
+
+    def delete_teacher(self, tid):
+        with self.conn() as c:
+            c.execute("UPDATE schedule SET teacher_id=NULL WHERE teacher_id=?", (tid,))
+            for t in ("assignments", "teacher_codes", "teacher_att", "teacher_lesson_att", "leave_requests"):
+                c.execute(f"DELETE FROM {t} WHERE teacher_id=?", (tid,))
+            c.execute("DELETE FROM teachers WHERE id=?", (tid,))
+
+    def set_cell(self, cls, weekday, period, code, teacher_id):
+        """Edit one timetable cell. code = subject code (e.g. 'm'); empty -> free period.
+        The teacher also gets a teaching assignment for that subject (score entry)."""
+        with self.conn() as c:
+            if not code:
+                c.execute("DELETE FROM schedule WHERE class_name=? AND weekday=? AND period=?",
+                          (cls, weekday, period))
+                return
+            subject = ie.subject_name(code)
+            c.execute("INSERT INTO schedule VALUES(?,?,?,?,?,?) ON CONFLICT(class_name,weekday,period) "
+                      "DO UPDATE SET code=excluded.code, teacher_id=excluded.teacher_id, "
+                      "subject=excluded.subject", (cls, weekday, period, code, teacher_id, subject))
+            if teacher_id and not c.execute(
+                    "SELECT 1 FROM assignments WHERE teacher_id=? AND subject=? AND class_name=?",
+                    (teacher_id, subject, cls)).fetchone():
+                c.execute("INSERT INTO assignments(teacher_id,code,subject,class_name,hours) VALUES(?,?,?,?,?)",
+                          (teacher_id, code, subject, cls, "កាលវិភាគ"))
+
+    def schedule_entries(self):
+        return [(r["class_name"], r["weekday"], r["period"], r["code"]) for r in self.q(
+            "SELECT class_name, weekday, period, code FROM schedule")]
+
+    # --------------------------------------------------------------- leave requests
+    def add_leave(self, tid, date_from, date_to, reason):
+        with self.conn() as c:
+            return c.execute("INSERT INTO leave_requests(teacher_id,date_from,date_to,reason,created_at) "
+                             "VALUES(?,?,?,?,?) RETURNING id", (tid, date_from, date_to, reason, now_iso())
+                             ).fetchone()["id"]
+
+    def leaves(self, tid=None, status=None):
+        sql = ("SELECT l.*, t.name AS teacher, t.tg_id FROM leave_requests l "
+               "LEFT JOIN teachers t ON t.id=l.teacher_id WHERE 1=1")
+        args = []
+        if tid:
+            sql += " AND l.teacher_id=?"
+            args.append(tid)
+        if status:
+            sql += " AND l.status=?"
+            args.append(status)
+        return self.q(sql + " ORDER BY (l.status='pending') DESC, l.id DESC LIMIT 100", args)
+
+    def leave(self, lid):
+        return self.q1("SELECT l.*, t.name AS teacher, t.tg_id FROM leave_requests l "
+                       "LEFT JOIN teachers t ON t.id=l.teacher_id WHERE l.id=?", (lid,))
+
+    def decide_leave(self, lid, approve, by, note):
+        lv = self.leave(lid)
+        with self.conn() as c:
+            c.execute("UPDATE leave_requests SET status=?, decided_by=?, decided_at=?, note=? WHERE id=?",
+                      ("approved" if approve else "rejected", by, now_iso(), note, lid))
+            if approve:                       # mark the teacher excused on those school days
+                d, end = dt.date.fromisoformat(lv["date_from"]), dt.date.fromisoformat(lv["date_to"])
+                while d <= end:
+                    if d.isoweekday() in WEEKDAYS:
+                        for s in SESSIONS:
+                            c.execute("INSERT INTO teacher_att(date,session,teacher_id,status,marked_by,updated_at) "
+                                      "VALUES(?,?,?,'E',?,?) ON CONFLICT(date,session,teacher_id) DO NOTHING",
+                                      (d.isoformat(), s, lv["teacher_id"], by, now_iso()))
+                    d += dt.timedelta(days=1)
+
+    def cancel_leave(self, lid, tid):
+        with self.conn() as c:
+            return c.execute("DELETE FROM leave_requests WHERE id=? AND teacher_id=? AND status='pending' "
+                             "RETURNING id", (lid, tid)).fetchone()
+
+    # --------------------------------------------------------------- month grids (reports)
+    def student_day_marks(self, cls, date_from, date_to):
+        """{student_id: {day: 'A'|'E'}} - a day counts as absent if any lesson was absent
+        without permission, else excused if any lesson was excused."""
+        out = {}
+        for r in self.q("SELECT student_id, date, status FROM lesson_att WHERE class_name=? "
+                        "AND date>=? AND date<=? AND status IN ('A','E')", (cls, date_from, date_to)):
+            day = int(r["date"][8:])
+            cur = out.setdefault(r["student_id"], {})
+            if cur.get(day) != "A":
+                cur[day] = r["status"]
+        return out
+
+    def teacher_day_marks(self, date_from, date_to):
+        """{teacher_id: {day: 'A'|'E'}} from teacher attendance (any session) and approved leave."""
+        out = {}
+        for r in self.q("SELECT teacher_id, date, status FROM teacher_att WHERE date>=? AND date<=? "
+                        "AND status IN ('A','E')", (date_from, date_to)):
+            cur = out.setdefault(r["teacher_id"], {})
+            day = int(r["date"][8:])
+            if cur.get(day) != "A":
+                cur[day] = r["status"]
+        for lv in self.q("SELECT teacher_id, date_from, date_to FROM leave_requests WHERE status='approved' "
+                         "AND date_to>=? AND date_from<=?", (date_from, date_to)):
+            d = max(dt.date.fromisoformat(lv["date_from"]), dt.date.fromisoformat(date_from))
+            end = min(dt.date.fromisoformat(lv["date_to"]), dt.date.fromisoformat(date_to))
+            while d <= end:
+                out.setdefault(lv["teacher_id"], {}).setdefault(d.day, "E")
+                d += dt.timedelta(days=1)
+        return out
+
+    # --------------------------------------------------------------- bot: PDF queue
+    def pdf_add(self, chat_id, file_id, name, kind):
+        with self.conn() as c:
+            c.execute("INSERT INTO pdf_queue(chat_id,file_id,name,kind,added) VALUES(?,?,?,?,?)",
+                      (chat_id, file_id, name, kind, now_iso()))
+        return self.q1("SELECT COUNT(*) n FROM pdf_queue WHERE chat_id=?", (chat_id,))["n"]
+
+    def pdf_list(self, chat_id):
+        return self.q("SELECT * FROM pdf_queue WHERE chat_id=? ORDER BY id", (chat_id,))
+
+    def pdf_clear(self, chat_id):
+        with self.conn() as c:
+            c.execute("DELETE FROM pdf_queue WHERE chat_id=?", (chat_id,))

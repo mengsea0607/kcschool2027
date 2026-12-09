@@ -10,7 +10,11 @@ import openpyxl
 import segno
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 
+TITLE_FONT = "Khmer OS Muol Light"
+BODY_FONT = "Khmer OS Siemreap"
+
 import _excel as ie
+import _forms
 import _pdf
 from _db import LABEL, MONTHS, PERIOD_TIME, SESSION_OF_PERIOD, STATUSES, WEEKDAYS
 
@@ -36,94 +40,125 @@ def _month_range(ym):
 
 
 # ---------------------------------------------------------------- report builders
-def daily(db, d):
+KH_DIGITS = str.maketrans("0123456789", "០១២៣៤៥៦៧៨៩")
+MARK = {"A": "អ", "E": "ច"}           # cell marks: absent without / with permission
+
+
+def _khdate(d):
+    return f"ថ្ងៃទី{str(d.day).translate(KH_DIGITS)} ខែ{MONTHS[d.month]} ឆ្នាំ{str(d.year).translate(KH_DIGITS)}"
+
+
+def _grid_cols(d):
+    y, m = d.year, d.month
+    days = calendar.monthrange(y, m)[1]
+    sundays = {i for i in range(1, days + 1) if dt.date(y, m, i).isoweekday() == 7}
+    return days, sundays
+
+
+def teacher_grid(db, d):
+    """Template 2: teachers by day of the month (attendance by admins + approved leave)."""
+    days, sundays = _grid_cols(d)
+    marks = db.teacher_day_marks(d.replace(day=1).isoformat(), d.isoformat())
+    rows = []
+    for i, t in enumerate(_forms.staff_order(db.all_teachers()), 1):
+        m = marks.get(t["id"], {})
+        rows.append([i, t["name"], _forms.SEX.get(t["sex"] or "", t["sex"]), _forms.job(t)] +
+                    [MARK.get(m.get(x), "") for x in range(1, days + 1)] +
+                    [sum(1 for v in m.values() if v == "E") or "", sum(1 for v in m.values() if v == "A") or ""])
+    return {"title": f"បញ្ជីអវត្តមានលោកគ្រូ អ្នកគ្រូ ខែ{MONTHS[d.month]} ឆ្នាំ{str(d.year).translate(KH_DIGITS)}",
+            "subtitle": f"បុគ្គលិកសរុប {len(rows)} នាក់ · ច = ច្បាប់ · អ = ឥតច្បាប់ · គិតដល់ {d.day:02d}/{d.month:02d}/{d.year}",
+            "header": ["ល.រ", "គោត្តនាម និងនាម", "ភេទ", "តួនាទី"] + [str(x) for x in range(1, days + 1)] +
+                      ["ច្បាប់", "ឥ.ច្បាប់"],
+            "rows": rows, "widths": [5, 24, 5, 18] + [4] * days + [8, 8], "font_size": 7,
+            "shade_cols": {3 + x for x in sundays}, "align_left": {1, 3},
+            "signatures": [("បានឃើញ និងឯកភាព", "នាយកសាលា"), (f"ធ្វើនៅ{SCHOOL} {_khdate(d)}", "លេខាធិការ")]}
+
+
+def teacher_lessons_day(db, d):
+    """Each lesson of the day: teacher, period, class, the teacher's own check-in, the
+    admins' teacher attendance, and whether student attendance was taken."""
     iso, wd = d.isoformat(), d.isoweekday()
     lessons = db.q("SELECT s.class_name, s.period, s.subject, s.teacher_id, t.name AS teacher "
-                   "FROM schedule s LEFT JOIN teachers t ON t.id=s.teacher_id WHERE s.weekday=?", (wd,))
+                   "FROM schedule s JOIN teachers t ON t.id=s.teacher_id WHERE s.weekday=? "
+                   "ORDER BY t.name, s.period", (wd,))
     taken = db.taken_periods(iso)
-    absent = db.absences(iso, iso)
-
-    per_class = {}
-    for r in lessons:
-        c = per_class.setdefault(r["class_name"], {"lessons": 0, "taken": 0, "A": 0, "L": 0, "E": 0,
-                                                   "students": set()})
-        c["lessons"] += 1
-        c["taken"] += (r["class_name"], r["period"]) in taken
-    for r in absent:
-        c = per_class.setdefault(r["class_name"], {"lessons": 0, "taken": 0, "A": 0, "L": 0, "E": 0,
-                                                   "students": set()})
-        c[r["status"]] += 1
-        if r["status"] == "A":
-            c["students"].add(r["student_id"])
-    summary = [(cls, len(db.students(cls)), v["lessons"], v["taken"], len(v["students"]),
-                v["A"], v["L"], v["E"])
-               for cls, v in sorted(per_class.items(), key=lambda kv: ie.class_sort_key(kv[0]))]
-
-    detail = [(r["class_name"], r["no"], r["name"], r["period"], PERIOD_TIME[r["period"]],
-               r["subject"], r["teacher"], LABEL[r["status"]]) for r in absent]
-
-    tstatus = {}
-    for s in ("am", "pm"):
-        for tid, st in db.teacher_status_map(iso, s).items():
-            tstatus[(tid, s)] = st
     selfm = db.self_att_map(iso)
-    teach = sorted((r for r in lessons if r["teacher_id"]),
-                   key=lambda r: (r["teacher"], r["period"]))
-    teacher_rows = [(r["teacher"], r["period"], PERIOD_TIME[r["period"]], r["class_name"], r["subject"],
-                     LABEL.get(selfm.get((r["teacher_id"], r["period"])), "—"),
-                     LABEL.get(tstatus.get((r["teacher_id"], SESSION_OF_PERIOD[r["period"]])), "—"),
-                     "✔" if (r["class_name"], r["period"]) in taken else "✘") for r in teach]
-    sub = f"{SCHOOL} · {_kdate(iso)}"
-    return {"title": f"របាយការណ៍ប្រចាំថ្ងៃ {iso}", "file": f"daily_{iso}", "landscape": True,
-            "sections": [
-                {"title": "សង្ខេបអវត្តមានសិស្សតាមថ្នាក់", "subtitle": sub,
-                 "header": ["ថ្នាក់", "ចំនួនសិស្ស", "ម៉ោងសិក្សា", "ម៉ោងបានចុះ", "សិស្សអវត្តមាន",
-                            "អវត្តមាន(ម៉ោង)", "មកយឺត", "សុំច្បាប់"],
-                 "rows": summary, "widths": [10, 12, 12, 12, 14, 14, 10, 10]},
-                {"title": "បញ្ជីសិស្សអវត្តមាន មកយឺត សុំច្បាប់", "subtitle": sub,
-                 "header": ["ថ្នាក់", "ល.រ", "ឈ្មោះសិស្ស", "ម៉ោង", "ពេលវេលា", "មុខវិជ្ជា", "គ្រូ",
-                            "ស្ថានភាព"],
-                 "rows": detail, "widths": [8, 6, 26, 6, 13, 16, 22, 12]},
-                {"title": "គ្រូ តាមម៉ោងបង្រៀន", "subtitle": sub + " · ✔ = បានចុះអវត្តមានសិស្ស",
-                 "header": ["គ្រូ", "ម៉ោង", "ពេលវេលា", "ថ្នាក់", "មុខវិជ្ជា", "គ្រូចុះវត្តមានខ្លួនឯង",
-                            "វត្តមានគ្រូ (អ្នកគ្រប់គ្រង)", "ចុះអវត្តមានសិស្ស"],
-                 "rows": teacher_rows, "widths": [22, 6, 12, 8, 16, 14, 14, 12]},
-            ]}
+    tstatus = {(tid, s): st for s in ("am", "pm") for tid, st in db.teacher_status_map(iso, s).items()}
+    rows = [(r["teacher"], r["period"], PERIOD_TIME[r["period"]], r["class_name"], r["subject"],
+             LABEL.get(selfm.get((r["teacher_id"], r["period"])), "—"),
+             LABEL.get(tstatus.get((r["teacher_id"], SESSION_OF_PERIOD[r["period"]])), "—"),
+             "បាន" if (r["class_name"], r["period"]) in taken else "មិនទាន់") for r in lessons]
+    return {"title": f"គ្រូ តាមម៉ោងបង្រៀន {_kdate(iso)}", "subtitle": SCHOOL, "official": False,
+            "header": ["គ្រូ", "ម៉ោង", "ពេលវេលា", "ថ្នាក់", "មុខវិជ្ជា", "គ្រូចុះវត្តមានខ្លួនឯង",
+                       "វត្តមានគ្រូ (អ្នកគ្រប់គ្រង)", "ចុះអវត្តមានសិស្ស"],
+            "rows": rows, "widths": [22, 6, 12, 8, 16, 14, 14, 12], "align_left": {0}}
 
 
-def monthly(db, ym):
-    a, b = _month_range(ym)
-    absent = db.absences(a, b)
-    summary, students = [], []
+def _absence_list(db, a, z, cls=None, title=None):
+    rows = db.absences(a, z, cls=cls)
+    return {"title": title or f"បញ្ជីសិស្សអវត្តមាន តាមម៉ោង {_kdate(a)}", "subtitle": SCHOOL, "official": False,
+            "header": ["កាលបរិច្ឆេទ", "ថ្នាក់", "ល.រ", "ឈ្មោះសិស្ស", "ម៉ោង", "ពេលវេលា", "មុខវិជ្ជា", "គ្រូ", "ស្ថានភាព"],
+            "rows": [(r["date"], r["class_name"], r["no"], r["name"], r["period"], PERIOD_TIME[r["period"]],
+                      r["subject"], r["teacher"], LABEL[r["status"]]) for r in rows],
+            "widths": [12, 7, 5, 24, 5, 12, 15, 20, 11], "align_left": {3, 7}}
+
+
+def daily(db, d, cls=None):
+    """Daily report on the school's forms: form 1 for every class (this month, filled up to
+    this day), form 2 (teachers' signature sheet of this day), then today's absences by hour."""
+    iso = d.isoformat()
+    classes = [cls] if cls else [c["name"] for c in db.classes()]
+    sections = [_forms.student_section(db, c, d, d) for c in classes]
+    if not cls:
+        sections.append(_forms.teacher_section(db, d))
+        sections.append(teacher_lessons_day(db, d))
+    sections.append(_absence_list(db, iso, iso, cls))
+    return {"title": f"របាយការណ៍ប្រចាំថ្ងៃ {iso}", "file": f"daily_{cls + '_' if cls else ''}{iso}",
+            "landscape": True, "sections": sections}
+
+
+def my_scores(db, a, exam):
+    """Scores a subject teacher entered for one class and exam (Khmer: three columns)."""
+    parts = ie.score_parts(a["subject"])
+    maps = {p: db.score_map(a["class_name"], p, exam["id"]) for p in parts}
+    rows = [[i, s["name"], s["sex"]] + [maps[p].get(s["id"]) for p in parts]
+            for i, s in enumerate(db.students(a["class_name"]), 1)]
+    t = db.teacher(a["teacher_id"])
+    return {"title": f"ពិន្ទុ {a['subject']} ថ្នាក់ {a['class_name']} {exam['name']}",
+            "file": f"scores_{a['class_name']}_{a['id']}_{exam['id']}", "landscape": False,
+            "sections": [{"title": f"តារាងពិន្ទុមុខវិជ្ជា {a['subject']} ថ្នាក់ទី {a['class_name']}",
+                          "subtitle": f"{exam['name']} · ពិន្ទុពេញ {exam['max_score']:g} · គ្រូ {t['name'] if t else ''}",
+                          "header": ["ល.រ", "គោត្តនាម និងនាម", "ភេទ"] + parts,
+                          "rows": rows, "widths": [6, 40, 8] + [18] * len(parts), "align_left": {1},
+                          "signatures": [("បានឃើញ និងឯកភាព", "នាយកសាលា"),
+                                         (f"ធ្វើនៅ{SCHOOL} {_khdate(dt.date.today())}", "គ្រូមុខវិជ្ជា")]}]}
+
+
+def monthly(db, ym, today=None):
+    """Monthly report: form 1 for every class (whole month), form 2 for every school day of
+    the month, the teachers' month grid and a summary by class."""
+    first, last = (dt.date.fromisoformat(x) for x in _month_range(ym))
+    upto = min(last, today or dt.date.today())
+    sections = [_forms.student_section(db, c["name"], first, upto) for c in db.classes()]
+    school_days = {r["weekday"] for r in db.q("SELECT DISTINCT weekday FROM schedule")}
+    day = first
+    while day <= upto:
+        if day.isoweekday() in school_days:
+            sections.append(_forms.teacher_section(db, day))
+        day += dt.timedelta(days=1)
+    sections.append(teacher_grid(db, upto))
+    summary = []
     for c in db.classes():
         data, lessons = db.month_student_report(ym, c["name"])
         tot = {k: sum(cnt.get(k, 0) for _, cnt in data) for k in ("A", "L", "E")}
         summary.append((c["name"], len(data), lessons, tot["A"], tot["L"], tot["E"]))
-        students += [(c["name"], s["no"], s["name"], cnt.get("A", 0), cnt.get("L", 0), cnt.get("E", 0))
-                     for s, cnt in data if any(cnt.get(k) for k in ("A", "L", "E"))]
-    detail = [(r["date"], r["class_name"], r["no"], r["name"], r["period"], PERIOD_TIME[r["period"]],
-               r["subject"], r["teacher"], LABEL[r["status"]]) for r in absent]
-    trows = [(r["date"], SESS[r["session"]], r["name"], LABEL[r["status"]]) for r in db.q(
-        "SELECT a.date, a.session, t.name, a.status FROM teacher_att a JOIN teachers t "
-        "ON t.id=a.teacher_id WHERE a.date LIKE ? AND a.status<>'P' ORDER BY a.date, a.session, t.name",
-        (ym + "%",))]
-    sub = f"{SCHOOL} · {_month_name(ym)}"
-    return {"title": f"របាយការណ៍អវត្តមាន {_month_name(ym)}", "file": f"monthly_{ym}",
-            "landscape": True, "sections": [
-                {"title": "សង្ខេបតាមថ្នាក់", "subtitle": sub,
-                 "header": ["ថ្នាក់", "ចំនួនសិស្ស", "ម៉ោងបានចុះ", "អវត្តមាន(ម៉ោង)", "មកយឺត", "សុំច្បាប់"],
-                 "rows": summary, "widths": [10, 12, 12, 14, 10, 10]},
-                {"title": "សិស្សដែលមានអវត្តមាន", "subtitle": sub,
-                 "header": ["ថ្នាក់", "ល.រ", "ឈ្មោះសិស្ស", "អវត្តមាន", "មកយឺត", "សុំច្បាប់"],
-                 "rows": students, "widths": [8, 6, 28, 10, 10, 10]},
-                {"title": "លម្អិត តាមម៉ោង", "subtitle": sub,
-                 "header": ["កាលបរិច្ឆេទ", "ថ្នាក់", "ល.រ", "ឈ្មោះសិស្ស", "ម៉ោង", "ពេលវេលា", "មុខវិជ្ជា",
-                            "គ្រូ", "ស្ថានភាព"],
-                 "rows": detail, "widths": [12, 7, 5, 24, 5, 12, 15, 20, 11]},
-                {"title": "គ្រូអវត្តមាន មកយឺត សុំច្បាប់", "subtitle": sub,
-                 "header": ["កាលបរិច្ឆេទ", "ពេល", "គ្រូ", "ស្ថានភាព"],
-                 "rows": trows, "widths": [14, 10, 28, 14]},
-            ]}
+    sections.append({"title": "សង្ខេបអវត្តមានសិស្សតាមថ្នាក់ (ម៉ោង)", "subtitle": f"{SCHOOL} · {_month_name(ym)}",
+                     "header": ["ថ្នាក់", "ចំនួនសិស្ស", "ម៉ោងបានចុះ", "អវត្តមាន(ម៉ោង)", "មកយឺត", "សុំច្បាប់"],
+                     "rows": summary, "widths": [10, 12, 12, 14, 10, 10]})
+    sections.append(_absence_list(db, first.isoformat(), upto.isoformat(),
+                                  title=f"បញ្ជីសិស្សអវត្តមាន តាមម៉ោង {_month_name(ym)}"))
+    return {"title": f"របាយការណ៍ប្រចាំខែ {_month_name(ym)}", "file": f"monthly_{ym}",
+            "landscape": True, "sections": sections}
 
 
 def class_month(db, cls, ym):
@@ -169,7 +204,9 @@ def score_sheet(db, cls, exam):
                 "title": f"តារាងពិន្ទុ ថ្នាក់ {cls} · {exam['name']}", "subtitle": sub,
                 "header": ["ល.រ", "ឈ្មោះសិស្ស", "ភេទ"] + cols + ["សរុប", "មធ្យមភាគ", "ចំណាត់ថ្នាក់"],
                 "rows": rows, "widths": [4, 22, 4] + [8] * len(cols) + [8, 8, 8],
-                "font_size": 6.5 if len(cols) > 17 else 7}]}
+                "font_size": 6.5 if len(cols) > 17 else 7, "align_left": {1},
+                "signatures": [("បានឃើញ និងឯកភាព", "នាយកសាលា"),
+                               (f"ធ្វើនៅ{SCHOOL} {_khdate(dt.date.today())}", "គ្រូបន្ទុកថ្នាក់")]}]}
 
 
 # ---------------------------------------------------------------- QR codes
@@ -189,7 +226,7 @@ def qr_cards(db, start_link):
     for i, t in enumerate(teachers):
         if i % 12 == 0:
             pdf.add_page()
-            pdf.set_font("kh", "B", 12)
+            pdf.set_font("muol", "", 11)
             pdf.cell(0, 7, f"{SCHOOL} · ស្កេន QR ដើម្បីភ្ជាប់គណនីគ្រូ", new_x="LMARGIN", new_y="NEXT")
         k = i % 12
         x, y = 10 + (k % cols) * (w + 1), 19 + (k // cols) * (h + 1)
@@ -199,14 +236,14 @@ def qr_cards(db, start_link):
         buf.seek(0)
         pdf.image(buf, x=x + (w - 42) / 2, y=y + 2, w=42, h=42)
         pdf.set_xy(x, y + 45)
-        pdf.set_font("kh", "B", 11)
+        pdf.set_font("sr", "", 11)
         pdf.cell(w, 7, t["name"], align="C")
         pdf.set_xy(x, y + 53)
-        pdf.set_font("kh", "", 9)
+        pdf.set_font("sr", "", 9)
         pdf.cell(w, 6, f"លេខកូដ៖ {t['link_code']}", align="C")
     if not teachers:
         pdf.add_page()
-        pdf.set_font("kh", "", 12)
+        pdf.set_font("sr", "", 12)
         pdf.cell(0, 10, "គ្រូទាំងអស់បានភ្ជាប់គណនីរួចហើយ")
     return bytes(pdf.output())
 
@@ -217,39 +254,77 @@ def to_pdf(rep):
 
 
 def to_xlsx(rep):
+    """One sheet per section. Titles in Khmer OS Muol Light, text in Khmer OS Siemreap
+    (the fonts Cambodian school computers use)."""
     wb = openpyxl.Workbook()
     wb.remove(wb.active)
     used = set()
+    body = Font(name=BODY_FONT, size=10)
+    border = Border(top=THIN, bottom=THIN, left=THIN, right=THIN)
     for sec in rep["sections"]:
+        if sec.get("draw_xlsx"):                      # a school form drawn by _forms
+            sec["draw_xlsx"](wb)
+            continue
         name = re.sub(r"[\[\]:*?/\\]", "", sec["title"])[:31] or "Sheet"
         while name in used:
-            name = name[:29] + str(len(used))
+            name = name[:28] + str(len(used))
         used.add(name)
         ws = wb.create_sheet(name)
-        ws.append([sec["title"]])
-        ws["A1"].font = Font(bold=True, size=13)
-        ws.append([sec.get("subtitle", "")])
-        ws.append([])
-        ws.append(sec["header"])
-        for cell in ws[4]:
-            cell.font = Font(bold=True)
+        ncol = len(sec["header"])
+        last = openpyxl.utils.get_column_letter(ncol)
+        r = 1
+        if sec.get("official", True):
+            for text in ("ព្រះរាជាណាចក្រកម្ពុជា", "ជាតិ សាសនា ព្រះមហាក្សត្រ"):
+                ws.cell(r, 1, text).font = Font(name=TITLE_FONT, size=11)
+                ws.merge_cells(f"A{r}:{last}{r}")
+                ws.cell(r, 1).alignment = Alignment(horizontal="center")
+                r += 1
+            ws.cell(r, 1, SCHOOL).font = Font(name=TITLE_FONT, size=10)
+            r += 1
+        ws.cell(r, 1, sec["title"]).font = Font(name=TITLE_FONT, size=12)
+        ws.merge_cells(f"A{r}:{last}{r}")
+        ws.cell(r, 1).alignment = Alignment(horizontal="center")
+        r += 1
+        if sec.get("subtitle"):
+            ws.cell(r, 1, sec["subtitle"]).font = body
+            ws.merge_cells(f"A{r}:{last}{r}")
+            ws.cell(r, 1).alignment = Alignment(horizontal="center")
+            r += 1
+        head = r + 1
+        for j, h in enumerate(sec["header"], 1):
+            cell = ws.cell(head, j, h)
+            cell.font = Font(name=BODY_FONT, size=10, bold=True)
             cell.fill = HEAD_FILL
             cell.alignment = Alignment(wrap_text=True, horizontal="center", vertical="center")
-            cell.border = Border(top=THIN, bottom=THIN, left=THIN, right=THIN)
-        for r in sec["rows"]:
-            ws.append(list(r))
-        for row in ws.iter_rows(min_row=5):
-            for cell in row:
-                cell.border = Border(top=THIN, bottom=THIN, left=THIN, right=THIN)
+            cell.border = border
+        shade = set(sec.get("shade_cols") or ())
+        left = set(sec.get("align_left") or ())
+        grey = PatternFill("solid", fgColor="EBEBEB")
+        for i, row in enumerate(sec["rows"], head + 1):
+            for j, v in enumerate(row):
+                cell = ws.cell(i, j + 1, v)
+                cell.font = body
+                cell.border = border
+                cell.alignment = Alignment(horizontal="left" if j in left else "center", vertical="center")
+                if j in shade:
+                    cell.fill = grey
+        end = head + len(sec["rows"]) + 2
+        for k, lines in enumerate(sec.get("signatures") or []):
+            col = 2 if k == 0 else max(ncol - 6, 4)
+            for n, line in enumerate(lines):
+                c = ws.cell(end + n, col, line)
+                c.font = Font(name=TITLE_FONT if n == len(lines) - 1 else BODY_FONT, size=10)
         for i, wdt in enumerate(sec.get("widths") or []):
             ws.column_dimensions[openpyxl.utils.get_column_letter(i + 1)].width = wdt * 1.1 + 2
-        ws.freeze_panes = "C5" if len(sec["header"]) > 10 else "A5"
+        ws.freeze_panes = ws.cell(head + 1, 3 if ncol > 10 else 1)
         ws.page_setup.orientation = "landscape" if rep.get("landscape") else "portrait"
         ws.page_setup.fitToWidth = 1
+        ws.sheet_properties.pageSetUpPr.fitToPage = True
+        ws.page_setup.fitToHeight = 0
     buf = io.BytesIO()
     wb.save(buf)
     return buf.getvalue()
 
 
-__all__ = ["daily", "monthly", "class_month", "score_sheet", "qr_svg", "qr_cards", "to_pdf",
+__all__ = ["daily", "my_scores", "teacher_grid", "monthly", "class_month", "score_sheet", "qr_svg", "qr_cards", "to_pdf",
            "to_xlsx", "STATUSES"]
