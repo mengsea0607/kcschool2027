@@ -208,7 +208,7 @@ def test_scores_with_khmer_parts(app):
     s0, s1 = g.body["students"][0]["id"], g.body["students"][1]["id"]
     body = lambda sc, **k: {"aid": a["id"], "exam": ex["id"], "scores": sc, **k}
     assert call(app, 300, "POST", "/api/scores", body=body({str(s0): 87.5, str(s1): ""})).body["saved"] == 1
-    assert call(app, 300, "POST", "/api/scores", body=body({str(s0): 101})).status == 400
+    assert call(app, 300, "POST", "/api/scores", body=body({str(s0): g.body["exam"]["max"] + 1})).status == 400
     assert call(app, 300, "POST", "/api/scores", body=body({str(s0): "abc"})).status == 400
     other_class = app.db.students("7A")[0]["id"]
     assert call(app, 300, "POST", "/api/scores", body=body({str(other_class): 5})).status == 400
@@ -232,8 +232,30 @@ def test_scores_with_khmer_parts(app):
         assert r.status == 200
     assert call(app, uid, "POST", "/api/scores", body={"aid": ka["id"], "exam": ex["id"],
                                                         "part": "គណិតវិទ្យា", "scores": {}}).status == 400
+    # Khmer literature (and maths) are out of 150; the other Khmer parts stay out of 100
+    kq = lambda part: {"aid": ka["id"], "exam": ex["id"], "part": part}
+    assert call(app, uid, "GET", "/api/scores", kq("អក្សរសាស្ត្រខ្មែរ")).body["exam"]["max"] == 150
+    assert call(app, uid, "GET", "/api/scores", kq("តែងសេចក្ដី")).body["exam"]["max"] == 100
+    assert call(app, uid, "POST", "/api/scores", body={**kq("អក្សរសាស្ត្រខ្មែរ"), "scores": {str(sid): 151}}).status == 400
+    assert call(app, uid, "POST", "/api/scores", body={**kq("តែងសេចក្ដី"), "scores": {str(sid): 101}}).status == 400
+    assert call(app, uid, "POST", "/api/scores", body={**kq("អក្សរសាស្ត្រខ្មែរ"), "scores": {str(sid): 150}}).status == 200
+    assert call(app, uid, "POST", "/api/scores", body={**kq("អក្សរសាស្ត្រខ្មែរ"), "scores": {str(sid): 8}}).status == 200
+    mt = app.db.q1("SELECT t.name, a.id FROM assignments a JOIN teachers t ON t.id=a.teacher_id "
+                   "WHERE a.subject='គណិតវិទ្យា' ORDER BY a.id")
+    t = app.teachers[mt["name"]]
+    if not t["tg_id"]:
+        app.db.link_teacher(t["link_code"], 401)
+    muid = app.db.teacher(t["id"])["tg_id"]
+    mb = lambda v: {"aid": mt["id"], "exam": ex["id"], "scores": {str(msid): v}}
+    mcls = app.db.q1("SELECT class_name FROM assignments WHERE id=?", (mt["id"],))["class_name"]
+    msid = app.db.students(mcls)[0]["id"]
+    assert call(app, muid, "GET", "/api/scores", {"aid": mt["id"], "exam": ex["id"]}).body["exam"]["max"] == 150
+    assert call(app, muid, "POST", "/api/scores", body=mb(140)).status == 200
+    assert call(app, muid, "POST", "/api/scores", body=mb(150.5)).status == 400
+    assert api.reports._full_marks(["គណិតវិទ្យា", "រូបវិទ្យា"], 100) == "100 (គណិតវិទ្យា 150)"
+    assert api.reports._full_marks(["គណិតវិទ្យា"], 100) == "គណិតវិទ្យា 150"
     cols, data = app.db.score_sheet(kt["class_name"], ex["id"])
-    assert cols[:3] == ka["parts"] and data[0][1] == {"អក្សរសាស្ត្រខ្មែរ": 8, "តែងសេចក្ដី": 7, "សរសេរតាមអាន": 9}
+    assert cols[:3] == ka["parts"] and {p: data[0][1][p] for p in ka["parts"]} == {"អក្សរសាស្ត្រខ្មែរ": 8, "តែងសេចក្ដី": 7, "សរសេរតាមអាន": 9}
 
 
 def test_schedule_and_admin(app):
