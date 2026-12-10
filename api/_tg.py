@@ -11,9 +11,9 @@ class TelegramError(Exception):
     pass
 
 
-def _open(req):
+def _open(req, timeout=30):
     try:
-        with urllib.request.urlopen(req, timeout=30) as r:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
             out = json.loads(r.read())
     except urllib.error.HTTPError as e:
         out = json.loads(e.read() or b"{}")
@@ -29,12 +29,14 @@ def call(token, method, **params):
     return _open(req)
 
 
-def send_document(token, chat_id, filename, data, caption=None):
+def send_document(token, chat_id, filename, data, caption=None, reply_markup=None):
     boundary = uuid.uuid4().hex
     parts = []
     fields = {"chat_id": str(chat_id)}
     if caption:
-        fields["caption"] = caption
+        fields["caption"] = caption[:1024]
+    if reply_markup:
+        fields["reply_markup"] = json.dumps(reply_markup)
     for k, v in fields.items():
         parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'
                      .encode())
@@ -45,7 +47,7 @@ def send_document(token, chat_id, filename, data, caption=None):
     req = urllib.request.Request(API.format(token=token, method="sendDocument"),
                                  data=b"".join(parts),
                                  headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
-    return _open(req)
+    return _open(req, timeout=120)                 # up to 50 MB upload
 
 
 def start_markup(webapp_url):

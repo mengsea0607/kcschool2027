@@ -101,6 +101,8 @@ def get_app():
                 app_ = api.App(open_db(), bot_token(), admin_ids())
                 app_.start_link = start_link
                 app_.notify = lambda chat, text: tg.call(bot_token(), "sendMessage", chat_id=chat, text=text)
+                app_.notify_doc = lambda chat, name, data, caption, markup=None: tg.send_document(
+                    bot_token(), chat, name, data, caption, markup)
                 _app = app_
     return _app
 

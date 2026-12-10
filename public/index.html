@@ -152,7 +152,7 @@ async function api(method, path, { query, body } = {}) {
       body: body ? JSON.stringify(body) : undefined });
   } catch (e) { throw new Error('មិនអាចតភ្ជាប់បានទេ សូមព្យាយាមម្តងទៀត'); }
   const ct = res.headers.get('content-type') || '';
-  if (res.ok && (ct.includes('spreadsheetml') || ct.includes('pdf'))) return res.blob();
+  if (res.ok && (ct.includes('spreadsheetml') || ct.includes('wordprocessingml') || ct.includes('pdf'))) return res.blob();
   const j = await res.json().catch(() => ({}));
   if (!res.ok) { const e = new Error(j.error || 'មានបញ្ហា'); e.status = res.status; throw e; }
   return j;
@@ -630,6 +630,8 @@ function viewAdmin() {
 /* ---------- leave requests ---------- */
 const LSTAT = { pending: '⏳ រង់ចាំ', approved: '✅ អនុម័ត', rejected: '❌ បដិសេធ' };
 const ddmm = iso => fdate(iso);
+const leaveForm = l => `<div class="row" style="margin-top:8px"><button class="chip" data-act="dl" data-q='${esc(JSON.stringify({ kind: 'leave', id: l.id, fmt: 'pdf' }))}'>📄 PDF</button>
+  <button class="chip" data-act="dl" data-q='${esc(JSON.stringify({ kind: 'leave', id: l.id, fmt: 'docx' }))}'>📝 Word</button></div>`;
 const leaveDays = l => ddmm(l.from) + (l.to !== l.from ? ' ដល់ ' + ddmm(l.to) : '');
 function viewLeave() {
   const L = S.leave;
@@ -639,11 +641,12 @@ function viewLeave() {
     <label class="grow small">ដល់ថ្ងៃ<input type="date" id="lvto" value="${L.to}" min="${addDays(S.me.today, -S.me.window_days)}"></label></div>
     <label class="small">មូលហេតុ<textarea id="lvreason" rows="3" maxlength="500" placeholder="ឧ. ឈឺ · មានធុរៈគ្រួសារ · ចូលរួមវគ្គបណ្តុះបណ្តាល…">${esc(L.reason)}</textarea></label>
     <button class="btn block" data-act="lvsend" style="margin-top:8px">📨 ផ្ញើសំណើ</button>
-    <p class="muted small" style="margin:6px 0 0">នាយក/នាយករង/នាយិការង/លេខា នឹងទទួលដំណឹងក្នុង Telegram</p></div>`;
+    <p class="muted small" style="margin:6px 0 0">នាយក/នាយករង/នាយិការង/លេខា នឹងទទួលពាក្យសុំ PDF ក្នុង Telegram ដើម្បីអនុម័ត · អ្នកអាចទាញយកពាក្យសុំជា PDF ឬ Word ខាងក្រោម</p></div>`;
   if (!L.list) return h + `<div class="spin">កំពុងផ្ទុក…</div>`;
   h += `<h2>សំណើរបស់ខ្ញុំ</h2>` + (L.list.length ? L.list.map(l => `<div class="card small">
     <div class="row"><b class="grow">📅 ${leaveDays(l)}</b><span>${LSTAT[l.status]}</span></div>
     <div style="margin-top:4px">💬 ${esc(l.reason)}</div>${l.note ? `<div class="muted">↳ ${esc(l.note)}</div>` : ''}
+    ${leaveForm(l)}
     ${l.status === 'pending' ? `<button class="chip" data-act="lvcancel" data-id="${l.id}" style="margin-top:6px">លុបសំណើ</button>` : ''}</div>`).join('') : '<p class="muted">មិនទាន់មានសំណើ</p>');
   return h;
 }
@@ -655,6 +658,7 @@ function viewApprove() {
   return h + L.map(l => `<div class="card small">
     <div class="row"><b class="grow">👩‍🏫 ${esc(l.teacher || '?')}</b><span>${LSTAT[l.status]}</span></div>
     <div>📅 ${leaveDays(l)}</div><div>💬 ${esc(l.reason)}</div>${l.note ? `<div class="muted">↳ ${esc(l.note)}</div>` : ''}
+    ${leaveForm(l)}
     ${l.status === 'pending' ? `<div class="row" style="margin-top:8px"><button class="btn grow" data-act="lvok" data-id="${l.id}">✅ អនុម័ត</button>
       <button class="btn ghost grow" data-act="lvno" data-id="${l.id}">❌ បដិសេធ</button></div>` : ''}</div>`).join('');
 }
@@ -952,7 +956,7 @@ document.addEventListener('click', async ev => {
       const q = JSON.parse(el.dataset.q); el.disabled = true; toast('កំពុងរៀបចំឯកសារ…');
       try {
         const r = await api('GET', '/api/report/file', { query: { ...q, send: '1' } });
-        if (r instanceof Blob) { const u = URL.createObjectURL(r); const l = document.createElement('a'); l.href = u; l.download = 'report.' + (q.fmt || 'pdf'); l.click(); }
+        if (r instanceof Blob) { const u = URL.createObjectURL(r); const l = document.createElement('a'); l.href = u; l.download = (q.kind === 'leave' ? 'leave_' + q.id : 'report') + '.' + (q.fmt || 'pdf'); l.click(); }
         else toast('✅ បានផ្ញើឯកសារទៅ Telegram របស់អ្នក');
       } finally { el.disabled = false; }
     } else if (act === 'qr') { S.qr = await api('GET', '/api/admin/qr', { query: { id: el.dataset.id } }); render(); }

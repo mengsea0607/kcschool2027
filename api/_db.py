@@ -88,6 +88,8 @@ CREATE TABLE IF NOT EXISTS subjects(
 CREATE TABLE IF NOT EXISTS pdf_queue(
   id SERIAL PRIMARY KEY, chat_id BIGINT NOT NULL, file_id TEXT NOT NULL, name TEXT, kind TEXT,
   added TEXT);
+ALTER TABLE pdf_queue ADD COLUMN IF NOT EXISTS size BIGINT DEFAULT 0;
+CREATE TABLE IF NOT EXISTS pdf_state(chat_id BIGINT PRIMARY KEY, message_id BIGINT);
 ALTER TABLE teachers ADD COLUMN IF NOT EXISTS sex TEXT;
 ALTER TABLE teachers ADD COLUMN IF NOT EXISTS ord INTEGER;
 CREATE TABLE IF NOT EXISTS teacher_lesson_att(
@@ -937,11 +939,20 @@ class DB:
         return out
 
     # --------------------------------------------------------------- bot: PDF queue
-    def pdf_add(self, chat_id, file_id, name, kind):
+    def pdf_add(self, chat_id, file_id, name, kind, size=0):
         with self.conn() as c:
-            c.execute("INSERT INTO pdf_queue(chat_id,file_id,name,kind,added) VALUES(?,?,?,?,?)",
-                      (chat_id, file_id, name, kind, now_iso()))
+            c.execute("INSERT INTO pdf_queue(chat_id,file_id,name,kind,added,size) VALUES(?,?,?,?,?,?)",
+                      (chat_id, file_id, name, kind, now_iso(), size or 0))
         return self.q1("SELECT COUNT(*) n FROM pdf_queue WHERE chat_id=?", (chat_id,))["n"]
+
+    def pdf_status_msg(self, chat_id, message_id=None):
+        """Get (message_id=None) or set the id of the 'Files uploaded' card shown to this chat."""
+        if message_id is None:
+            r = self.q1("SELECT message_id FROM pdf_state WHERE chat_id=?", (chat_id,))
+            return r["message_id"] if r else None
+        with self.conn() as c:
+            c.execute("INSERT INTO pdf_state(chat_id,message_id) VALUES(?,?) ON CONFLICT(chat_id) "
+                      "DO UPDATE SET message_id=excluded.message_id", (chat_id, message_id))
 
     def pdf_list(self, chat_id):
         return self.q("SELECT * FROM pdf_queue WHERE chat_id=? ORDER BY id", (chat_id,))
@@ -949,3 +960,4 @@ class DB:
     def pdf_clear(self, chat_id):
         with self.conn() as c:
             c.execute("DELETE FROM pdf_queue WHERE chat_id=?", (chat_id,))
+            c.execute("DELETE FROM pdf_state WHERE chat_id=?", (chat_id,))

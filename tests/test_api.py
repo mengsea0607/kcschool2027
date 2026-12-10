@@ -473,6 +473,8 @@ def test_admin_ids_logout_and_login(app):
 def test_leave_request_flow(app):
     sent = []
     app.notify = lambda chat, text: sent.append((chat, text))
+    docs = []
+    app.notify_doc = lambda chat, name, data, cap, markup=None: docs.append((chat, name, data, cap, markup))
     d = api.today()
     body = {"from": d.isoformat(), "to": (d + dt.timedelta(days=1)).isoformat(), "reason": "ឈឺ"}
     assert call(app, 999, "POST", "/api/leave", body=body).status == 403          # not a teacher
@@ -480,17 +482,47 @@ def test_leave_request_flow(app):
     assert call(app, 300, "POST", "/api/leave", body={**body, "to": "2000-01-01"}).status == 400
     r = call(app, 300, "POST", "/api/leave", body=body)
     assert r.status == 200
-    admins = {c for c, _ in sent}
+    admins = {x[0] for x in docs}
     assert 200 in admins and 111 in admins and 300 not in admins                # director + ADMIN_IDS
+    chat, name, data, cap, markup = docs[0]                                      # the PDF form + approve buttons
+    assert name.endswith(".pdf") and data[:4] == b"%PDF" and "សំណើសុំច្បាប់ថ្មី" in cap
+    assert [b["callback_data"] for b in markup["inline_keyboard"][0]] == [f"lv:ok:{r.body['id']}", f"lv:no:{r.body['id']}"]
+    # the teacher downloads the form as PDF and Word; strangers cannot
+    q = {"kind": "leave", "id": r.body["id"]}
+    assert call(app, 300, "GET", "/api/report/file", {**q, "fmt": "pdf"}).body[:4] == b"%PDF"
+    assert call(app, 300, "GET", "/api/report/file", {**q, "fmt": "docx"}).body[:2] == b"PK"
+    assert call(app, 200, "GET", "/api/report/file", {**q, "fmt": "docx"}).status == 200
+    assert call(app, 100, "GET", "/api/report/file", {**q, "fmt": "pdf"}).status == 403
+    assert call(app, 300, "GET", "/api/report/file", {"kind": "daily", "fmt": "docx"}).status in (400, 403)
     mine = call(app, 300, "GET", "/api/leave").body["leaves"]
     assert mine[0]["status"] == "pending" and mine[0]["reason"] == "ឈឺ"
     assert call(app, 300, "GET", "/api/leave", {"all": "1"}).status == 403
     assert call(app, 300, "POST", "/api/leave/decide", body={"id": r.body["id"], "approve": True}).status == 403
     assert call(app, 200, "GET", "/api/me").body["pending_leaves"] == 1
+    sent.clear(); docs.clear()
+    # the director approves straight from the Telegram message
+    import _bot, _tg
+    calls = []
+    _tg_call = _tg.call
+    _tg.call = lambda tok, method, **p: calls.append((method, p)) or True
+    try:
+        cb = {"id": "9", "data": f"lv:ok:{r.body['id']}", "from": {"id": 100},
+              "message": {"chat": {"id": 200}, "message_id": 5, "caption": "x"}}
+        _bot.handle(app, {"callback_query": cb}, "", api.today())
+        assert not docs and app.db.leave(r.body["id"])["status"] == "pending"      # not an admin: refused
+        cb["from"] = {"id": 200}
+        _bot.handle(app, {"callback_query": cb}, "", api.today())
+    finally:
+        _tg.call = _tg_call
+    assert app.db.leave(r.body["id"])["status"] == "approved"
+    assert docs and docs[0][0] == 300 and "អនុម័ត" in docs[0][3] and docs[0][2][:4] == b"%PDF"
+    assert any(m == "editMessageCaption" for m, _ in calls)
+    assert call(app, 200, "POST", "/api/leave/decide", body={"id": r.body["id"], "approve": True}).status == 409
+    r2x = call(app, 300, "POST", "/api/leave", body={**body, "reason": "ធុរៈ"}).body["id"]
     sent.clear()
-    assert call(app, 200, "POST", "/api/leave/decide", body={"id": r.body["id"], "approve": True,
-                                                              "note": "សូមជាឆាប់"}).status == 200
-    assert sent and sent[0][0] == 300 and "អនុម័ត" in sent[0][1]
+    assert call(app, 200, "POST", "/api/leave/decide", body={"id": r2x, "approve": False, "note": "ទេ"}).status == 200
+    assert sent and sent[0][0] == 300 and "បដិសេធ" in sent[0][1]
+    sent.clear()
     assert call(app, 200, "POST", "/api/leave/decide", body={"id": r.body["id"], "approve": False}).status == 409
     tid = app.teachers["ណុប ដេត"]["id"]
     if d.isoweekday() != 7:
@@ -632,9 +664,11 @@ def test_bot_combine_pdf(app, monkeypatch):
     monkeypatch.setattr(_tg, "send_document", lambda token, chat, name, data, caption=None: out.append((chat, name, data, caption)))
     msg = lambda **k: {"message": {"chat": {"id": 300, "type": "private"}, "from": {"id": 300}, **k}}
     _bot.handle(app, msg(document={"file_id": "f1", "file_name": "a.pdf", "mime_type": "application/pdf"}), "", api.today())
-    assert "សរុប 1" in tg.last()["text"]
+    assert "Total: 1 file " in tg.last()["text"] and "a.pdf" in tg.last()["text"]
     _bot.handle(app, msg(photo=[{"file_id": "small"}, {"file_id": "f2"}]), "", api.today())
-    assert tg.last()["reply_markup"]["inline_keyboard"][0][0]["callback_data"] == "pdf:go"
+    kb = tg.last()["reply_markup"]["inline_keyboard"]
+    assert kb[0][0]["callback_data"] == "pdf:go" and [b["callback_data"] for b in kb[1]] == ["pdf:add", "pdf:clear"]
+    assert "Total: 2 files" in tg.last()["text"]
     _bot.handle(app, msg(document={"file_id": "x", "file_name": "a.docx", "mime_type": "application/msword"}), "", api.today())
     assert "PDF ឬរូបភាព" in tg.last()["text"]
     n_pages = len(PdfReader(io.BytesIO(pdf2)).pages)
@@ -650,6 +684,26 @@ def test_bot_combine_pdf(app, monkeypatch):
                             "document": {"file_id": "f1", "file_name": "a.pdf", "mime_type": "application/pdf"}}}
     _bot.handle(app, stranger, "", api.today())
     assert "សម្រាប់គ្រូ" in tg.last()["text"] and app.db.pdf_list(5) == []
+    # limits: 100 files, 200 MB in total, 20 MB per file; big results are split below 50 MB
+    big = lambda i, mb: {"file_id": f"b{i}", "file_name": f"d{i}.pdf", "mime_type": "application/pdf",
+                         "file_size": mb << 20}
+    _bot.handle(app, msg(document=big(0, 21)), "", api.today())
+    assert "20MB" in tg.last()["text"] and app.db.pdf_list(300) == []
+    for i in range(10):
+        _bot.handle(app, msg(document=big(i, 20)), "", api.today())
+    assert len(app.db.pdf_list(300)) == 10
+    _bot.handle(app, msg(document=big(11, 1)), "", api.today())
+    assert "200MB" in tg.last()["text"] and len(app.db.pdf_list(300)) == 10
+    assert [len(p) for p in _bot.split_parts(app.db.pdf_list(300))] == [2] * 5
+    assert "earlier files" not in _bot.pdf_card(app.db.pdf_list(300))
+    app.db.pdf_clear(300)
+    for i in range(100):
+        app.db.pdf_add(300, f"s{i}", f"s{i}.pdf", "pdf", 1000)
+    _bot.handle(app, msg(document=big(101, 1)), "", api.today())
+    assert "100" in tg.last()["text"] and len(app.db.pdf_list(300)) == 100
+    card = _bot.pdf_card(app.db.pdf_list(300))
+    assert "Total: 100 files" in card and "90 earlier files" in card and len(card) < 4096
+    app.db.pdf_clear(300)
 
 
 def test_teacher_form_and_monthly(app):

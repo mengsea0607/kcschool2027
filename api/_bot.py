@@ -95,29 +95,77 @@ def find_students(db, text):
 
 
 # ---------------------------------------------------------------- combine PDF
-MAX_FILES = 30
+MAX_FILES = 100
+MAX_TOTAL = 200 * 1024 * 1024        # all queued files together
+MAX_ONE = 20 * 1024 * 1024           # Telegram lets a bot download at most 20 MB per file
+PART_BUDGET = 40 * 1024 * 1024       # one result PDF stays below Telegram's 50 MB upload limit
+SHOW_LAST = 10                       # rows of the status card (a message holds 4096 chars)
 PDF_HELP = ("📎 បញ្ចូល PDF ជាឯកសារតែមួយ (សម្រាប់គ្រូ និងអ្នកគ្រប់គ្រង)\n"
-            "1️⃣ ផ្ញើឯកសារ PDF ឬរូបថត ទៅ bot តាមលំដាប់ដែលចង់បាន\n"
-            "2️⃣ ចុច «✅ បញ្ចូលគ្នា» ឬផ្ញើ /combine\n"
+            "1️⃣ ផ្ញើឯកសារ PDF ឬរូបថត ទៅ bot តាមលំដាប់ដែលចង់បាន "
+            f"(ច្រើនបំផុត {MAX_FILES} ឯកសារ · សរុប {MAX_TOTAL >> 20}MB)\n"
+            "2️⃣ ចុច «COMBINE PDF» ឬផ្ញើ /combine\n"
             "🗑 /clear ដើម្បីលុបឯកសារដែលបានផ្ញើ")
 
 
-def _pdf_markup(n):
-    return {"inline_keyboard": [[{"text": f"✅ បញ្ចូលគ្នាជា PDF ({n})", "callback_data": "pdf:go"},
-                                 {"text": "🗑 លុបចោល", "callback_data": "pdf:clear"}]]}
+def _mb(n):
+    return f"{n / 1048576:.1f} MB"
+
+
+def _pdf_markup():
+    return {"inline_keyboard": [
+        [{"text": "📄 COMBINE PDF", "callback_data": "pdf:go"}],
+        [{"text": "➕ Add Files", "callback_data": "pdf:add"},
+         {"text": "🗑 Clear All", "callback_data": "pdf:clear"}]]}
+
+
+def pdf_card(items):
+    """The 'Files uploaded' status card (HTML)."""
+    esc = lambda x: str(x).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    total = sum(i["size"] or 0 for i in items)
+    lines = ["បញ្ចូលឯកសារ PDF ច្រើនចូលគ្នា ជា PDF តែមួយ។", "", "📁 <b>Files uploaded</b>", ""]
+    if len(items) > SHOW_LAST:
+        lines += [f"<i>… and {len(items) - SHOW_LAST} earlier files</i>", ""]
+    for it in items[-SHOW_LAST:]:
+        lines += [f"📄 <b>{esc(it['name'])}</b>", f"      {_mb(it['size'] or 0)} · ✅ Ready", ""]
+    lines += [f"<i>Total: {len(items)} file{'s' if len(items) != 1 else ''} • {_mb(total)}"
+              f" (max {MAX_FILES} files · {MAX_TOTAL >> 20} MB)</i>", "",
+              "✔️ <b>Ready to Combine</b>"]
+    return "\n".join(lines)
+
+
+def show_card(app, chat):
+    """(Re)send the status card at the bottom of the chat, removing the previous one."""
+    token = app.bot_token
+    old = app.db.pdf_status_msg(chat)
+    if old:
+        try:
+            tg.call(token, "deleteMessage", chat_id=chat, message_id=old)
+        except Exception:  # noqa: BLE001 - already gone / too old
+            pass
+    res = tg.call(token, "sendMessage", chat_id=chat, text=pdf_card(app.db.pdf_list(chat)),
+                  parse_mode="HTML", reply_markup=_pdf_markup())
+    if isinstance(res, dict) and res.get("message_id"):
+        app.db.pdf_status_msg(chat, res["message_id"])
 
 
 def _may_combine(app, user):
     return bool(app.db.teacher_by_tg(user)) or user in app.admin_ids
 
 
-def combine_pdf(token, items):
+def _fetch(token, items):
+    """Download all files (a few at a time) -> list of bytes in the original order."""
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        return list(ex.map(lambda it: tg.download(token, it["file_id"]), items))
+
+
+def combine_pdf(token, items, blobs=None):
     """Telegram files (PDF pages / images, in order) -> one PDF (bytes, page count)."""
     from PIL import Image
     from pypdf import PdfReader, PdfWriter
+    blobs = blobs if blobs is not None else _fetch(token, items)
     w = PdfWriter()
-    for it in items:
-        data = tg.download(token, it["file_id"])
+    for it, data in zip(items, blobs):
         if it["kind"] == "image":
             img = Image.open(io.BytesIO(data))
             img = img.convert("RGB")
@@ -134,18 +182,36 @@ def combine_pdf(token, items):
     return out.getvalue(), len(w.pages)
 
 
+def split_parts(items, budget=PART_BUDGET):
+    """Keep the order; start a new part when the next file would push this one over the budget."""
+    parts, cur, size = [], [], 0
+    for it in items:
+        sz = it["size"] or 0
+        if cur and size + sz > budget:
+            parts.append(cur)
+            cur, size = [], 0
+        cur.append(it)
+        size += sz
+    return parts + ([cur] if cur else [])
+
+
 def do_combine(app, chat, say):
     items = app.db.pdf_list(chat)
     if not items:
         return say("📎 មិនទាន់មានឯកសារទេ។\n\n" + PDF_HELP)
-    say(f"⏳ កំពុងបញ្ចូល {len(items)} ឯកសារ…")
+    parts = split_parts(items)
+    say(f"⏳ កំពុងបញ្ចូល {len(items)} ឯកសារ…"
+        + (f"\n(ធំជាង 50MB ដូច្នេះនឹងផ្ញើជា {len(parts)} ឯកសារ)" if len(parts) > 1 else ""))
+    stamp = f"{dt.datetime.now():%Y%m%d_%H%M}"
     try:
-        data, pages = combine_pdf(app.bot_token, items)
+        for n, part in enumerate(parts, 1):
+            data, pages = combine_pdf(app.bot_token, part)
+            name = f"combined_{stamp}" + (f"_part{n}" if len(parts) > 1 else "") + ".pdf"
+            cap = (f"✅ PDF រួម {len(part)} ឯកសារ · {pages} ទំព័រ · {_mb(len(data))}"
+                   + (f" · ផ្នែក {n}/{len(parts)}" if len(parts) > 1 else ""))
+            tg.send_document(app.bot_token, chat, name, data, caption=cap)
     except Exception as e:  # noqa: BLE001 - a broken/locked file
         return say(f"❌ មិនអាចបញ្ចូលបានទេ ({type(e).__name__})។ ពិនិត្យថាឯកសារមិនខូច ឬមិនមានពាក្យសម្ងាត់។")
-    name = f"combined_{dt.datetime.now():%Y%m%d_%H%M}.pdf"
-    tg.send_document(app.bot_token, chat, name, data,
-                     caption=f"✅ PDF រួម {len(items)} ឯកសារ · {pages} ទំព័រ")
     app.db.pdf_clear(chat)
 
 
@@ -161,15 +227,42 @@ def receive_file(app, msg, chat, user, say):
             kind = "image"
         else:
             return say("📎 ទទួលតែឯកសារ PDF ឬរូបភាពប៉ុណ្ណោះ។")
-        if (doc.get("file_size") or 0) > 20 * 1024 * 1024:
-            return say("📎 ឯកសារធំពេក (លើស 20MB)។")
+        size = doc.get("file_size") or 0
         file_id = doc["file_id"]
     else:
-        kind, name, file_id = "image", "photo.jpg", photo[-1]["file_id"]
-    if len(app.db.pdf_list(chat)) >= MAX_FILES:
-        return say(f"📎 អាចបញ្ចូលបានច្រើនបំផុត {MAX_FILES} ឯកសារ។ ចុច ✅ បញ្ចូលគ្នា ជាមុនសិន។")
-    n = app.db.pdf_add(chat, file_id, name, kind)
-    say(f"📎 បានទទួល៖ {name}\nសរុប {n} ឯកសារ · ផ្ញើបន្ថែម ឬចុចប៊ូតុងខាងក្រោម", _pdf_markup(n))
+        kind, name, file_id, size = "image", "photo.jpg", photo[-1]["file_id"], photo[-1].get("file_size") or 0
+    if size > MAX_ONE:
+        return say(f"📎 ឯកសារនីមួយៗធំពេក (លើស {MAX_ONE >> 20}MB — ដែនកំណត់របស់ Telegram bot)។")
+    queued = app.db.pdf_list(chat)
+    if len(queued) >= MAX_FILES:
+        return say(f"📎 អាចបញ្ចូលបានច្រើនបំផុត {MAX_FILES} ឯកសារ។ ចុច COMBINE PDF ជាមុនសិន។")
+    if sum(i["size"] or 0 for i in queued) + size > MAX_TOTAL:
+        return say(f"📎 ទំហំសរុបលើស {MAX_TOTAL >> 20}MB។ ចុច COMBINE PDF ជាមុនសិន។")
+    app.db.pdf_add(chat, file_id, name, kind, size)
+    show_card(app, chat)
+
+
+def leave_callback(app, cb, approve, lid):
+    """An admin pressed ✅/❌ under a leave request sent to them as a PDF."""
+    import _handlers as api
+    user = (cb.get("from") or {}).get("id")
+    r = api.leave_decide(api.Ctx(app, {"id": user}), lid, approve)
+    msg = cb.get("message") or {}
+    if r.status == 200:
+        who = (app.db.teacher_by_tg(user) or {}).get("name") or "អ្នកគ្រប់គ្រង"
+        answer = "✅ បានអនុម័ត" if approve else "❌ បានបដិសេធ"
+        note = f"\n\n{answer} ដោយ {who}"
+    else:
+        answer = r.body.get("error", "មានបញ្ហា")
+        note = f"\n\n⚪ {answer}" if r.status == 409 else ""
+    tg.call(app.bot_token, "answerCallbackQuery", callback_query_id=cb["id"], text=answer)
+    if msg.get("chat") and (r.status == 200 or r.status == 409):       # remove the buttons
+        try:
+            tg.call(app.bot_token, "editMessageCaption", chat_id=msg["chat"]["id"],
+                    message_id=msg["message_id"], caption=((msg.get("caption") or "") + note)[:1024],
+                    reply_markup={"inline_keyboard": []})
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def handle(app, update, site_url, today):
@@ -179,6 +272,9 @@ def handle(app, update, site_url, today):
                                       "web_app": {"url": site_url}}]]} if site_url else None
 
     cb = update.get("callback_query")
+    lm = re.fullmatch(r"lv:(ok|no):(\d+)", (cb or {}).get("data") or "")
+    if cb and lm:
+        return leave_callback(app, cb, lm.group(1) == "ok", int(lm.group(2)))
     if cb and (cb.get("data") or "").startswith("pdf:"):
         tg.call(token, "answerCallbackQuery", callback_query_id=cb["id"])
         chat = ((cb.get("message") or {}).get("chat") or {}).get("id")
@@ -188,6 +284,8 @@ def handle(app, update, site_url, today):
         if chat and _may_combine(app, user or chat):
             if cb["data"] == "pdf:go":
                 do_combine(app, chat, say)
+            elif cb["data"] == "pdf:add":
+                say("➕ ផ្ញើឯកសារ PDF ឬរូបថតបន្ថែមបាន (ច្រើនឯកសារក្នុងពេលតែមួយក៏បាន)")
             elif cb["data"] == "pdf:clear":
                 db.pdf_clear(chat)
                 say("🗑 បានលុបឯកសារទាំងអស់")

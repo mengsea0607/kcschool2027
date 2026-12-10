@@ -2,7 +2,7 @@
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "regions": ["sin1"],
   "functions": {
-    "api/index.py": { "maxDuration": 60, "includeFiles": "data/**" }
+    "api/index.py": { "maxDuration": 300, "includeFiles": "data/**" }
   },
   "rewrites": [
     { "source": "/api/:path*", "destination": "/api/index?__path=:path*" }

@@ -4,3 +4,4 @@ fpdf2>=2.8
 uharfbuzz>=0.39
 segno>=1.6
 pypdf>=4.0
+python-docx>=1.1

@@ -12,6 +12,7 @@ import time
 from urllib.parse import parse_qsl
 
 import _excel as ie
+import _leave_form
 import _reports as reports
 from _db import MONTHS, PERIOD_TIME, PERIODS, SESSIONS, STATUSES, WEEKDAYS, periods_time, session_of
 
@@ -37,6 +38,7 @@ class App:
         self.dev_user = dev_user      # {"id":..} - local testing only
         self.start_link = None        # code -> "https://t.me/<bot>?start=<code>" (set by index.py)
         self.notify = None            # (telegram chat id, text) -> None (set by index.py)
+        self.notify_doc = None        # (chat id, filename, bytes, caption, reply_markup) -> None
 
     def tell(self, chat_id, text):
         if self.notify and chat_id:
@@ -44,6 +46,14 @@ class App:
                 self.notify(chat_id, text)
             except Exception:  # noqa: BLE001 - a notification must never break the request
                 pass
+
+
+    def tell_doc(self, chat_id, name, data, caption, markup=None):
+        if self.notify_doc and chat_id:
+            try:
+                self.notify_doc(chat_id, name, data, caption, markup)
+            except Exception:  # noqa: BLE001
+                self.tell(chat_id, caption)       # at least the text gets through
 
 
 def today():
@@ -506,9 +516,13 @@ XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 def h_report_file(ctx, q, b):
     """?kind=daily|monthly|class|scores|myscores|qr &fmt=xlsx|pdf  (+date / ym / class / exam / aid)"""
     kind, fmt = q.get("kind"), q.get("fmt", "xlsx")
-    if fmt not in ("xlsx", "pdf"):
+    if fmt not in ("xlsx", "pdf", "docx"):
         return err(400, "ទម្រង់មិនត្រឹមត្រូវ")
     db = ctx.db
+    if kind == "leave":
+        return _leave_file(ctx, q.get("id"), fmt)
+    if fmt == "docx":
+        return err(400, "ទម្រង់មិនត្រឹមត្រូវ")
     if kind == "daily":
         if not ctx.is_admin:
             return err(403, "សម្រាប់អ្នកគ្រប់គ្រង")
@@ -633,6 +647,56 @@ def h_leave_list(ctx, q, b):
     return Resp(200, {"leaves": [_leave_json(r) for r in rows]})
 
 
+DOCX = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+
+
+def leave_form(db, lv):
+    """(content dict, teacher) of the printed form for one leave request row."""
+    t = db.teacher(lv["teacher_id"])
+    return _leave_form.content(dict(lv), dict(t) if t else None)
+
+
+def _leave_file(ctx, lid, fmt):
+    try:
+        lv = ctx.db.leave(int(lid or 0))
+    except (TypeError, ValueError):
+        lv = None
+    if not lv or not (ctx.is_admin or (ctx.teacher and lv["teacher_id"] == ctx.teacher["id"])):
+        return err(403, "មិនមានសិទ្ធិ")
+    c = leave_form(ctx.db, lv)
+    if fmt == "docx":
+        return Resp(200, _leave_form.to_docx(c), ctype=DOCX, filename=c["file"] + ".docx")
+    if fmt == "pdf":
+        return Resp(200, _leave_form.to_pdf(c), ctype="application/pdf", filename=c["file"] + ".pdf")
+    return err(400, "ទម្រង់មិនត្រឹមត្រូវ")
+
+
+def leave_markup(lid):
+    return {"inline_keyboard": [[{"text": "✅ អនុម័ត", "callback_data": f"lv:ok:{lid}"},
+                                 {"text": "❌ បដិសេធ", "callback_data": f"lv:no:{lid}"}]]}
+
+
+def leave_decide(ctx, lid, approve, note=None):
+    """Approve / reject (admins only); tells the teacher. -> Resp"""
+    if not ctx.is_admin:
+        return err(403, "សម្រាប់អ្នកគ្រប់គ្រង")
+    lv = ctx.db.leave(lid)
+    if not lv:
+        return err(404, "រកមិនឃើញ")
+    if lv["status"] != "pending":
+        return err(409, "សំណើនេះបានសម្រេចរួចហើយ")
+    ctx.db.decide_leave(lv["id"], approve, ctx.tg, note)
+    days = lv["date_from"] + ("" if lv["date_to"] == lv["date_from"] else f" ដល់ {lv['date_to']}")
+    text = (("✅ សំណើសុំច្បាប់របស់អ្នកត្រូវបានអនុម័ត" if approve else
+             "❌ សំណើសុំច្បាប់របស់អ្នកត្រូវបានបដិសេធ") + f"\n📅 {days}" + (f"\n💬 {note}" if note else ""))
+    if approve:                       # the teacher gets the form with the approval date filled in
+        c = leave_form(ctx.db, ctx.db.leave(lid))
+        ctx.app.tell_doc(lv["tg_id"], c["file"] + ".pdf", _leave_form.to_pdf(c), text)
+    else:
+        ctx.app.tell(lv["tg_id"], text)
+    return Resp(200, {"ok": True})
+
+
 def h_leave_add(ctx, q, b):
     if not ctx.teacher:
         return err(403, "សម្រាប់គ្រូ")
@@ -647,9 +711,12 @@ def h_leave_add(ctx, q, b):
         return err(400, "ចន្លោះថ្ងៃមិនត្រឹមត្រូវ")
     lid = ctx.db.add_leave(ctx.teacher["id"], a.isoformat(), z.isoformat(), reason[:500])
     days = f"{a:%d/%m/%Y}" + (f" ដល់ {z:%d/%m/%Y}" if z != a else "")
+    text = (f"📝 សំណើសុំច្បាប់ថ្មី\n👩‍🏫 {ctx.teacher['name']}\n📅 {days} ({(z - a).days + 1} ថ្ងៃ)\n"
+            f"💬 {reason[:300]}\n\n👇 សូមអនុម័ត ឬបដិសេធ (ពាក្យសុំ PDF ភ្ជាប់មកជាមួយ)")
+    c = leave_form(ctx.db, ctx.db.leave(lid))
+    pdf = _leave_form.to_pdf(c)
     for chat in _admin_chats(ctx):
-        ctx.app.tell(chat, f"📝 សំណើសុំច្បាប់ថ្មី\n👩‍🏫 {ctx.teacher['name']}\n📅 {days}\n💬 {reason[:500]}\n\n"
-                           "បើក Mini App → ⋯ ផ្សេងៗ → ✅ អនុម័តច្បាប់")
+        ctx.app.tell_doc(chat, c["file"] + ".pdf", pdf, text, leave_markup(lid))
     return Resp(200, {"ok": True, "id": lid})
 
 
@@ -660,21 +727,8 @@ def h_leave_cancel(ctx, q, b):
 
 
 def h_leave_decide(ctx, q, b):
-    if not ctx.is_admin:
-        return err(403, "សម្រាប់អ្នកគ្រប់គ្រង")
-    lv = ctx.db.leave(int(b.get("id") or 0))
-    if not lv:
-        return err(404, "រកមិនឃើញ")
-    if lv["status"] != "pending":
-        return err(409, "សំណើនេះបានសម្រេចរួចហើយ")
-    approve = bool(b.get("approve"))
     note = str(b.get("note") or "").strip()[:300] or None
-    ctx.db.decide_leave(lv["id"], approve, ctx.tg, note)
-    days = lv["date_from"] + ("" if lv["date_to"] == lv["date_from"] else f" ដល់ {lv['date_to']}")
-    ctx.app.tell(lv["tg_id"], ("✅ សំណើសុំច្បាប់របស់អ្នកត្រូវបានអនុម័ត" if approve else
-                               "❌ សំណើសុំច្បាប់របស់អ្នកត្រូវបានបដិសេធ") + f"\n📅 {days}"
-                              + (f"\n💬 {note}" if note else ""))
-    return Resp(200, {"ok": True})
+    return leave_decide(ctx, int(b.get("id") or 0), bool(b.get("approve")), note)
 
 
 # ---------------------------------------------------------------- admin: data management
