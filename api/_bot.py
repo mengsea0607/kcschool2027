@@ -11,6 +11,7 @@ import hashlib
 import hmac
 import io
 import re
+import time
 
 import _tg as tg
 from _db import LABEL, MONTHS, PERIOD_TIME, WEEKDAYS
@@ -99,6 +100,7 @@ MAX_FILES = 100
 MAX_TOTAL = 200 * 1024 * 1024        # all queued files together
 MAX_ONE = 20 * 1024 * 1024           # Telegram lets a bot download at most 20 MB per file
 PART_BUDGET = 40 * 1024 * 1024       # one result PDF stays below Telegram's 50 MB upload limit
+DEBOUNCE = 1.5                       # seconds: a burst of uploads gets ONE status card
 SHOW_LAST = 10                       # rows of the status card (a message holds 4096 chars)
 PDF_HELP = ("📎 បញ្ចូល PDF ជាឯកសារតែមួយ (សម្រាប់គ្រូ និងអ្នកគ្រប់គ្រង)\n"
             "1️⃣ ផ្ញើឯកសារ PDF ឬរូបថត ទៅ bot តាមលំដាប់ដែលចង់បាន "
@@ -134,18 +136,18 @@ def pdf_card(items):
 
 
 def show_card(app, chat):
-    """(Re)send the status card at the bottom of the chat, removing the previous one."""
+    """Send the status card at the bottom of the chat, then remove the previous one."""
     token = app.bot_token
     old = app.db.pdf_status_msg(chat)
+    res = tg.call(token, "sendMessage", chat_id=chat, text=pdf_card(app.db.pdf_list(chat)),
+                  parse_mode="HTML", reply_markup=_pdf_markup())
+    if isinstance(res, dict) and res.get("message_id"):
+        app.db.pdf_status_msg(chat, res["message_id"])
     if old:
         try:
             tg.call(token, "deleteMessage", chat_id=chat, message_id=old)
         except Exception:  # noqa: BLE001 - already gone / too old
             pass
-    res = tg.call(token, "sendMessage", chat_id=chat, text=pdf_card(app.db.pdf_list(chat)),
-                  parse_mode="HTML", reply_markup=_pdf_markup())
-    if isinstance(res, dict) and res.get("message_id"):
-        app.db.pdf_status_msg(chat, res["message_id"])
 
 
 def _may_combine(app, user):
@@ -155,7 +157,7 @@ def _may_combine(app, user):
 def _fetch(token, items):
     """Download all files (a few at a time) -> list of bytes in the original order."""
     from concurrent.futures import ThreadPoolExecutor
-    with ThreadPoolExecutor(max_workers=8) as ex:
+    with ThreadPoolExecutor(max_workers=16) as ex:
         return list(ex.map(lambda it: tg.download(token, it["file_id"]), items))
 
 
@@ -196,23 +198,34 @@ def split_parts(items, budget=PART_BUDGET):
 
 
 def do_combine(app, chat, say):
-    items = app.db.pdf_list(chat)
+    items = app.db.pdf_take(chat)                 # claimed: double clicks can't run it twice
     if not items:
         return say("📎 មិនទាន់មានឯកសារទេ។\n\n" + PDF_HELP)
     parts = split_parts(items)
-    say(f"⏳ កំពុងបញ្ចូល {len(items)} ឯកសារ…"
+    old = app.db.pdf_status_msg(chat)
+    say(f"⏳ កំពុងបញ្ចូល {len(items)} ឯកសារ… សូមរង់ចាំ"
         + (f"\n(ធំជាង 50MB ដូច្នេះនឹងផ្ញើជា {len(parts)} ឯកសារ)" if len(parts) > 1 else ""))
+    if old:                                       # the old card's buttons are dead now
+        try:
+            tg.call(app.bot_token, "deleteMessage", chat_id=chat, message_id=old)
+        except Exception:  # noqa: BLE001
+            pass
     stamp = f"{dt.datetime.now():%Y%m%d_%H%M}"
+    blobs = _fetch(app.bot_token, items)          # download everything at once, 16 in parallel
     try:
         for n, part in enumerate(parts, 1):
-            data, pages = combine_pdf(app.bot_token, part)
+            lo = sum(len(p) for p in parts[:n - 1])
+            data, pages = combine_pdf(app.bot_token, part, blobs[lo:lo + len(part)])
             name = f"combined_{stamp}" + (f"_part{n}" if len(parts) > 1 else "") + ".pdf"
             cap = (f"✅ PDF រួម {len(part)} ឯកសារ · {pages} ទំព័រ · {_mb(len(data))}"
                    + (f" · ផ្នែក {n}/{len(parts)}" if len(parts) > 1 else ""))
             tg.send_document(app.bot_token, chat, name, data, caption=cap)
-    except Exception as e:  # noqa: BLE001 - a broken/locked file
-        return say(f"❌ មិនអាចបញ្ចូលបានទេ ({type(e).__name__})។ ពិនិត្យថាឯកសារមិនខូច ឬមិនមានពាក្យសម្ងាត់។")
-    app.db.pdf_clear(chat)
+    except Exception as e:  # noqa: BLE001 - a broken/locked file: give the files back
+        for it in items:
+            app.db.pdf_add(chat, it["file_id"], it["name"], it["kind"], it["size"])
+        return say(f"❌ មិនអាចបញ្ចូលបានទេ ({type(e).__name__})។ ពិនិត្យថាឯកសារមិនខូច ឬមិនមានពាក្យសម្ងាត់ "
+                   "ហើយចុច /combine ម្តងទៀត (ឯកសារនៅរក្សាទុក)។")
+    app.db.pdf_clear(chat)                        # queue is empty; forget the card too
 
 
 def receive_file(app, msg, chat, user, say):
@@ -238,8 +251,11 @@ def receive_file(app, msg, chat, user, say):
         return say(f"📎 អាចបញ្ចូលបានច្រើនបំផុត {MAX_FILES} ឯកសារ។ ចុច COMBINE PDF ជាមុនសិន។")
     if sum(i["size"] or 0 for i in queued) + size > MAX_TOTAL:
         return say(f"📎 ទំហំសរុបលើស {MAX_TOTAL >> 20}MB។ ចុច COMBINE PDF ជាមុនសិន។")
-    app.db.pdf_add(chat, file_id, name, kind, size)
-    show_card(app, chat)
+    mine = app.db.pdf_add(chat, file_id, name, kind, size)
+    if DEBOUNCE:
+        time.sleep(DEBOUNCE)                      # wait for the rest of an album / burst
+    if app.db.pdf_last_id(chat) == mine:          # only the last upload of the burst answers
+        show_card(app, chat)
 
 
 def leave_callback(app, cb, approve, lid):

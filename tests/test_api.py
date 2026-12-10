@@ -656,6 +656,7 @@ def test_bot_combine_pdf(app, monkeypatch):
     from PIL import Image
     from pypdf import PdfReader
     tg = FakeTG(monkeypatch)
+    monkeypatch.setattr(_bot, "DEBOUNCE", 0)
     pdf2 = _pdf.build_pdf("t", [{"title": "ក", "header": ["a"], "rows": [[1]] * 80, "widths": [10]}])
     img = io.BytesIO(); Image.new("RGB", (300, 400), "red").save(img, "JPEG")
     files = {"f1": pdf2, "f2": img.getvalue()}
@@ -684,6 +685,15 @@ def test_bot_combine_pdf(app, monkeypatch):
                             "document": {"file_id": "f1", "file_name": "a.pdf", "mime_type": "application/pdf"}}}
     _bot.handle(app, stranger, "", api.today())
     assert "សម្រាប់គ្រូ" in tg.last()["text"] and app.db.pdf_list(5) == []
+    # a failed combine gives the files back; a burst of uploads yields one card (the last upload)
+    files["bad"] = b"not a pdf"
+    _bot.handle(app, msg(document={"file_id": "bad", "file_name": "bad.pdf", "mime_type": "application/pdf"}), "", api.today())
+    _bot.handle(app, msg(text="/combine"), "", api.today())
+    assert "❌" in tg.last()["text"] and len(app.db.pdf_list(300)) == 1
+    app.db.pdf_clear(300)
+    n0 = len([m for m, _ in tg.sent if m == "sendMessage"])
+    ids = [app.db.pdf_add(300, f"q{i}", "q.pdf", "pdf", 10) for i in range(3)]
+    assert app.db.pdf_last_id(300) == ids[-1] and len(app.db.pdf_take(300)) == 3 and app.db.pdf_take(300) == []
     # limits: 100 files, 200 MB in total, 20 MB per file; big results are split below 50 MB
     big = lambda i, mb: {"file_id": f"b{i}", "file_name": f"d{i}.pdf", "mime_type": "application/pdf",
                          "file_size": mb << 20}

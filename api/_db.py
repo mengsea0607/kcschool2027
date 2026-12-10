@@ -941,9 +941,19 @@ class DB:
     # --------------------------------------------------------------- bot: PDF queue
     def pdf_add(self, chat_id, file_id, name, kind, size=0):
         with self.conn() as c:
-            c.execute("INSERT INTO pdf_queue(chat_id,file_id,name,kind,added,size) VALUES(?,?,?,?,?,?)",
-                      (chat_id, file_id, name, kind, now_iso(), size or 0))
-        return self.q1("SELECT COUNT(*) n FROM pdf_queue WHERE chat_id=?", (chat_id,))["n"]
+            return c.execute("INSERT INTO pdf_queue(chat_id,file_id,name,kind,added,size) "
+                             "VALUES(?,?,?,?,?,?) RETURNING id",
+                             (chat_id, file_id, name, kind, now_iso(), size or 0)).fetchone()["id"]
+
+    def pdf_last_id(self, chat_id):
+        r = self.q1("SELECT MAX(id) m FROM pdf_queue WHERE chat_id=?", (chat_id,))
+        return r["m"] if r else None
+
+    def pdf_take(self, chat_id):
+        """Claim the whole queue atomically (a second click on COMBINE finds it empty)."""
+        with self.conn() as c:
+            rows = c.execute("DELETE FROM pdf_queue WHERE chat_id=? RETURNING *", (chat_id,)).fetchall()
+        return sorted((dict(r) for r in rows), key=lambda r: r["id"])
 
     def pdf_status_msg(self, chat_id, message_id=None):
         """Get (message_id=None) or set the id of the 'Files uploaded' card shown to this chat."""
