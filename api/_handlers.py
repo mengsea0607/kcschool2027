@@ -12,6 +12,7 @@ import time
 from urllib.parse import parse_qsl
 
 import _excel as ie
+import _docx
 import _leave_form
 import _reports as reports
 from _db import MONTHS, PERIOD_TIME, PERIODS, SESSIONS, STATUSES, WEEKDAYS, periods_time, session_of
@@ -521,6 +522,8 @@ def h_report_file(ctx, q, b):
     db = ctx.db
     if kind == "leave":
         return _leave_file(ctx, q.get("id"), fmt)
+    if kind == "timetable":
+        return _timetable_file(ctx, q, fmt)
     if fmt == "docx":
         return err(400, "ទម្រង់មិនត្រឹមត្រូវ")
     if kind == "daily":
@@ -670,6 +673,33 @@ def _leave_file(ctx, lid, fmt):
     if fmt == "pdf":
         return Resp(200, _leave_form.to_pdf(c), ctype="application/pdf", filename=c["file"] + ".pdf")
     return err(400, "ទម្រង់មិនត្រឹមត្រូវ")
+
+
+def _timetable_file(ctx, q, fmt):
+    """?kind=timetable &scope=me|class|classes|teachers (+class) &fmt=xlsx|pdf|docx"""
+    db, scope = ctx.db, q.get("scope")
+    cls = q.get("class", "")
+    if scope == "me":
+        if not ctx.teacher:
+            return err(403, "មិនទាន់ភ្ជាប់គណនីគ្រូ")
+        rep = reports.timetable(db, "me", teacher=ctx.teacher)
+    elif scope == "class":
+        if not any(c["name"] == cls for c in db.classes()):
+            return err(404, "រកមិនឃើញថ្នាក់")
+        rep = reports.timetable(db, "class", cls=cls)
+    elif scope == "classes":
+        rep = reports.timetable(db, "classes")
+    elif scope == "teachers":
+        if not ctx.is_admin:
+            return err(403, "សម្រាប់អ្នកគ្រប់គ្រង")
+        rep = reports.timetable(db, "teachers")
+    else:
+        return err(400, "របាយការណ៍មិនត្រឹមត្រូវ")
+    if fmt == "docx":
+        return Resp(200, _docx.to_docx(rep), ctype=DOCX, filename=rep["file"] + ".docx")
+    if fmt == "pdf":
+        return Resp(200, reports.to_pdf(rep), ctype="application/pdf", filename=rep["file"] + ".pdf")
+    return Resp(200, reports.to_xlsx(rep), ctype=XLSX, filename=rep["file"] + ".xlsx")
 
 
 def leave_markup(lid):

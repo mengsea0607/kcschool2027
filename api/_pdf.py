@@ -111,6 +111,9 @@ def build_pdf(title, sections, landscape=False):
                     hr.cell(soft_wrap(str(h)))
                 for r in rows:
                     row = table.row()
+                    if isinstance(r, dict):               # a merged band across the whole row
+                        row.cell(r["sep"], colspan=len(sec["header"]), style=FontFace(fill_color=SHADE, emphasis="BOLD"))
+                        continue
                     for j, v in enumerate(r):
                         row.cell("" if v is None else _fmt(v), style=shaded if j in shade else plain,
                                  align="LEFT" if j in left else None)

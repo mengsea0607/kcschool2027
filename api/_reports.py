@@ -260,6 +260,71 @@ def qr_cards(db, start_link):
     return bytes(pdf.output())
 
 
+# ---------------------------------------------------------------- timetables
+def _hr(t):
+    h = int(t.split(":")[0])
+    return str(h - 12 if h > 12 else h).translate(KH_DIGITS)
+
+
+def _hours(p):
+    """Period 1 -> '៧-៨' (afternoon: 13:00-14:00 -> '១-២', as on the paper forms)."""
+    a, b = PERIOD_TIME[p].split("-")
+    return f"{_hr(a)}-{_hr(b)}"
+
+
+SESSION_NAME = {"am": "ព្រឹក", "pm": "រសៀល"}
+
+
+def _tt_section(title, sheet, cell):
+    """One timetable page: a merged 'ព្រឹក ៧-១១' / 'រសៀល ១-៥' band before each session, then its
+    hours (rows) x Monday..Saturday (columns). cell(weekday, period) -> text."""
+    rows, last = [], None
+    for p in sorted(PERIOD_TIME):
+        ses = SESSION_OF_PERIOD.get(p)
+        if ses != last:
+            ps = [q for q in sorted(PERIOD_TIME) if SESSION_OF_PERIOD.get(q) == ses]
+            rows.append({"sep": f"{SESSION_NAME.get(ses, '')} {_hr(PERIOD_TIME[ps[0]].split('-')[0])}-"
+                                f"{_hr(PERIOD_TIME[ps[-1]].split('-')[1])}"})
+            last = ses
+        rows.append([_hours(p)] + [cell(w, p) for w in WEEKDAYS])
+    return {"title": title, "sheet": sheet, "subtitle": SCHOOL, "header": ["ម៉ោង"] + list(WEEKDAYS.values()),
+            "rows": rows, "widths": [14] + [26] * len(WEEKDAYS), "font_size": 8.5}
+
+
+def _class_tt(db, cls):
+    tt = db.class_timetable(cls)
+
+    def cell(w, p):
+        c = tt.get(w, {}).get(p)
+        if not c:
+            return ""
+        return c["subject"] + (f"\n({c['teacher']})" if c["teacher"] else "")
+    return _tt_section(f"កាលវិភាគថ្នាក់ {cls}", cls, cell)
+
+
+def _teacher_tt(db, t):
+    tt = db.teacher_timetable(t["id"])
+
+    def cell(w, p):
+        return " / ".join(f"{x['class']} {x['subject']}" for x in tt.get(w, {}).get(p, []))
+    return _tt_section(f"កាលវិភាគគ្រូ {t['name']}", t["name"], cell), bool(tt)
+
+
+def timetable(db, scope, cls=None, teacher=None):
+    """scope: class (one) | classes (all) | teachers (all) | me (one teacher row)."""
+    if scope == "class":
+        return {"title": f"កាលវិភាគថ្នាក់ {cls}", "file": f"timetable_{cls}", "landscape": True,
+                "sections": [_class_tt(db, cls)]}
+    if scope == "classes":
+        return {"title": "កាលវិភាគគ្រប់ថ្នាក់", "file": "timetable_classes", "landscape": True,
+                "sections": [_class_tt(db, c["name"]) for c in db.classes()]}
+    if scope == "me":
+        return {"title": f"កាលវិភាគ {teacher['name']}", "file": f"timetable_{teacher['id']}", "landscape": True,
+                "sections": [_teacher_tt(db, teacher)[0]]}
+    secs = [x for x, has in (_teacher_tt(db, t) for t in _forms.staff_order(db.all_teachers())) if has]
+    return {"title": "កាលវិភាគគ្រូទាំងអស់", "file": "timetable_teachers", "landscape": True, "sections": secs}
+
+
 # ---------------------------------------------------------------- renderers
 def to_pdf(rep):
     return _pdf.build_pdf(rep["title"], rep["sections"], landscape=rep.get("landscape", False))
@@ -277,7 +342,7 @@ def to_xlsx(rep):
         if sec.get("draw_xlsx"):                      # a school form drawn by _forms
             sec["draw_xlsx"](wb)
             continue
-        name = re.sub(r"[\[\]:*?/\\]", "", sec["title"])[:31] or "Sheet"
+        name = re.sub(r"[\[\]:*?/\\]", "", sec.get("sheet") or sec["title"])[:31] or "Sheet"
         while name in used:
             name = name[:28] + str(len(used))
         used.add(name)
@@ -313,11 +378,21 @@ def to_xlsx(rep):
         left = set(sec.get("align_left") or ())
         grey = PatternFill("solid", fgColor="EBEBEB")
         for i, row in enumerate(sec["rows"], head + 1):
+            if isinstance(row, dict):                     # a merged band across the whole row
+                ws.merge_cells(start_row=i, start_column=1, end_row=i, end_column=ncol)
+                c = ws.cell(i, 1, row["sep"])
+                c.font = Font(name=BODY_FONT, size=10, bold=True)
+                c.alignment = Alignment(horizontal="center", vertical="center")
+                for j in range(1, ncol + 1):
+                    ws.cell(i, j).fill = grey
+                    ws.cell(i, j).border = border
+                continue
             for j, v in enumerate(row):
                 cell = ws.cell(i, j + 1, v)
                 cell.font = body
                 cell.border = border
-                cell.alignment = Alignment(horizontal="left" if j in left else "center", vertical="center")
+                cell.alignment = Alignment(horizontal="left" if j in left else "center", vertical="center",
+                                           wrap_text=isinstance(v, str) and "\n" in v)
                 if j in shade:
                     cell.fill = grey
         end = head + len(sec["rows"]) + 2

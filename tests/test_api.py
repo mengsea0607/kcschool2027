@@ -541,6 +541,32 @@ def test_leave_request_flow(app):
     assert call(app, 300, "POST", "/api/leave/cancel", body={"id": r2}).status == 200
 
 
+# ---------------------------------------------------------------- timetable downloads
+def test_timetable_downloads(app):
+    from pypdf import PdfReader
+    get = lambda uid, fmt, **q: call(app, uid, "GET", "/api/report/file", {"kind": "timetable", "fmt": fmt, **q})
+    n = len(app.db.classes())
+    wb = openpyxl.load_workbook(io.BytesIO(get(100, "xlsx", scope="classes").body))
+    assert len(wb.sheetnames) == n and "7A" in wb.sheetnames
+    ws = wb["7A"]
+    allrows = [r for r in ws.iter_rows(values_only=True) if r and r[0]]
+    rows = [r for r in allrows if "-" in str(r[0]) and len(str(r[0])) <= 5]
+    assert len(rows) == 8 and rows[0][0] == "៧-៨" and rows[4][0] == "១-២"        # hours, not period numbers
+    assert [r[0] for r in allrows if str(r[0]).startswith(("ព្រឹក", "រសៀល"))] == ["ព្រឹក ៧-១១", "រសៀល ១-៥"]
+    assert any("(" in str(c) for r in rows for c in r[1:] if c)                   # (teacher name)
+    assert any(c for r in rows for c in r[1:])
+    assert get(100, "pdf", scope="class", **{"class": "7A"}).body[:4] == b"%PDF"
+    for sc, kw in (("class", {"class": "7A"}), ("classes", {}), ("me", {})):
+        d = get(300, "docx", scope=sc, **kw)
+        assert d.status == 200 and d.body[:2] == b"PK", sc
+    assert get(300, "xlsx", scope="teachers").status == 403                        # admins only
+    assert get(999, "xlsx", scope="me").status == 403                               # not a linked teacher
+    t = get(200, "pdf", scope="teachers")
+    assert t.status == 200 and len(PdfReader(io.BytesIO(t.body)).pages) >= 2
+    assert get(200, "docx", scope="teachers").body[:2] == b"PK"
+    assert get(300, "pdf", scope="class", **{"class": "ZZ"}).status == 404
+
+
 # ---------------------------------------------------------------- my scores download
 def test_subject_teacher_downloads_own_scores(app):
     me = call(app, 300, "GET", "/api/me").body

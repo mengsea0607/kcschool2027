@@ -81,7 +81,7 @@ input[type=text],input[type=search],input[type=number],select{font:inherit;color
 .tt .today{background:color-mix(in srgb,var(--accent) 12%,transparent)}
 .tt .sep td{background:var(--card);font-size:11px;color:var(--muted);height:22px}
 .tt .bad{color:var(--a)}
-.tt .pc{width:22px;color:var(--muted)}
+.tt .pc{width:34px;color:var(--muted);font-size:11px;white-space:nowrap}
 .err{color:var(--a)} .ok{color:var(--p)}
 input.sc{width:84px;text-align:center;flex:none;padding:8px 6px}
 input.sc.bad{border-color:var(--a);background:color-mix(in srgb,var(--a) 10%,transparent)}
@@ -270,7 +270,9 @@ function askConfirm(msg) {
 }
 
 /* ---------- shared bits ---------- */
-const ptxt = ps => ps.length > 1 ? `ម៉ោង ${kh(ps[0])}-${kh(ps[ps.length - 1])}` : `ម៉ោង ${kh(ps[0])}`;
+const hr12 = t => { const h = parseInt(t); return h > 12 ? h - 12 : h; };
+const hoursOf = ps => { const a = S.me.period_time[ps[0]].split('-')[0], b = S.me.period_time[ps[ps.length - 1]].split('-')[1]; return `${kh(hr12(a))}-${kh(hr12(b))}`; };
+const ptxt = ps => `ម៉ោង ${hoursOf(ps)}`;     // period 1 -> ម៉ោង ៧-៨ (the hours, not the period number)
 const ym0 = () => S.me.today.slice(0, 7);
 const ymName = ym => `ខែ${MONTHS[+ym.slice(5)]} ${kh(ym.slice(0, 4))}`;
 function monthPicker(ym, act) {
@@ -289,8 +291,8 @@ function dateNav(date, act) {
     <div class="grow" style="text-align:center"><b>${fdate(date)}</b><div class="muted small">${esc(S.me.weekdays[wdOf(date)] || 'អាទិត្យ')}</div></div>
     <button class="chip" data-act="${act}" data-n="1" ${date >= S.me.today ? 'disabled style="opacity:.4"' : ''}>បន្ទាប់ ▶︎</button></div>`;
 }
-const dlButtons = (q, label) => `<div class="row" style="margin-top:8px"><button class="btn grow" data-act="dl" data-q='${esc(JSON.stringify({ ...q, fmt: 'xlsx' }))}'>📊 Excel</button>
-  <button class="btn ghost grow" data-act="dl" data-q='${esc(JSON.stringify({ ...q, fmt: 'pdf' }))}'>📄 PDF</button></div>${label ? `<div class="muted small" style="margin-top:4px">${label}</div>` : ''}`;
+const dlButtons = (q, label, word) => `<div class="row" style="margin-top:8px"><button class="btn grow" data-act="dl" data-q='${esc(JSON.stringify({ ...q, fmt: 'xlsx' }))}'>📊 Excel</button>
+  <button class="btn ghost grow" data-act="dl" data-q='${esc(JSON.stringify({ ...q, fmt: 'pdf' }))}'>📄 PDF</button>${word ? `<button class="btn ghost grow" data-act="dl" data-q='${esc(JSON.stringify({ ...q, fmt: 'docx' }))}'>📝 Word</button>` : ''}</div>${label ? `<div class="muted small" style="margin-top:4px">${label}</div>` : ''}`;
 function lessonCard(l, i) {
   return `<div class="lesson ${l.can_mark ? '' : 'locked'}" data-act="picklesson" data-i="${i}">
     <div><b>${ptxt(l.periods)}</b> <span class="muted small">${kh(l.time)}</span></div>
@@ -460,8 +462,14 @@ function viewTT() {
   const m = S.me, t = S.tt;
   let h = `<h2>🗓 កាលវិភាគ</h2><div class="row wrap">`;
   if (m.teacher) h += `<button class="chip ${t.mode === 'me' ? 'on' : ''}" data-act="ttme">របស់ខ្ញុំ</button>`;
-  h += `<select id="ttcls" style="width:auto;min-width:130px"><option value="">ថ្នាក់…</option>${
+  h += `<select id="ttcls" style="width:auto;min-width:150px"><option value="">ថ្នាក់…</option>
+    <option value="__all" ${t.mode === 'all' ? 'selected' : ''}>🏫 គ្រប់ថ្នាក់</option>${m.is_admin ? `<option value="__t" ${t.mode === 'teachers' ? 'selected' : ''}>👩‍🏫 គ្រូទាំងអស់</option>` : ''}${
     allClasses().map(c => `<option ${t.mode === 'cls' && t.cls === c ? 'selected' : ''}>${c}</option>`).join('')}</select></div>`;
+  const dq = t.mode === 'me' ? { scope: 'me' } : t.mode === 'cls' ? { scope: 'class', class: t.cls } : t.mode === 'all' ? { scope: 'classes' } : { scope: 'teachers' };
+  const dl = dlButtons({ kind: 'timetable', ...dq }, 'ទាញយក Excel · PDF · Word (ផ្ញើទៅ Telegram របស់អ្នក)', true);
+  if (t.mode === 'all' || t.mode === 'teachers')
+    return h + `<div class="card" style="margin-top:10px"><b>${t.mode === 'all' ? '🏫 កាលវិភាគគ្រប់ថ្នាក់' : '👩‍🏫 កាលវិភាគគ្រូទាំងអស់'}</b>
+      <div class="muted small">ឯកសារមួយមានកាលវិភាគ${t.mode === 'all' ? 'ថ្នាក់នីមួយៗ (១ ថ្នាក់ ១ ទំព័រ/សន្លឹក)' : 'គ្រូម្នាក់ៗ (១ គ្រូ ១ ទំព័រ/សន្លឹក)'}</div>${dl}</div>`;
   if (!t.data) return h + `<div class="spin">កំពុងផ្ទុក…</div>`;
   const d = t.data, W = [1,2,3,4,5,6], today = wdOf(m.today);
   h += `<p class="muted small" style="margin:8px 0">${esc(d.mode === 'teacher' ? d.title : 'ថ្នាក់ ' + d.title)}</p><table class="tt"><tr><th class="pc"></th>${
@@ -469,7 +477,7 @@ function viewTT() {
   for (let p = 1; p <= 8; p++) {
     if (p === 1) h += `<tr class="sep"><td colspan="7">${SESS.am}</td></tr>`;
     if (p === 5) h += `<tr class="sep"><td colspan="7">${SESS.pm}</td></tr>`;
-    h += `<tr><td class="pc">${kh(p)}<div style="font-size:9px">${kh(m.period_time[p].split('-')[0])}</div></td>` + W.map(w => {
+    h += `<tr><td class="pc"><b>${hoursOf([p])}</b></td>` + W.map(w => {
       const c = (d.grid[w] || {})[p];
       let cell = '';
       if (c) cell = d.mode === 'teacher' ? esc(c) : (c.unresolved ? `<span class="bad">⚠️ ${esc(c.code.toUpperCase())}</span>` : esc(c.subject));
@@ -477,13 +485,14 @@ function viewTT() {
       return `<td class="${w === today ? 'today' : ''}"${na} ${c && d.mode === 'class' && c.teacher ? `title="${esc(c.teacher)}"` : ''}>${cell}</td>`;
     }).join('') + `</tr>`;
   }
-  return h + `</table>`;
+  return h + `</table>` + dl;
 }
 function allClasses() { return S.me.all_classes || []; }
 async function loadTT() {
   const t = S.tt; t.data = null; render();
   try {
-    if (t.mode === 'me') t.data = await api('GET', '/api/schedule', { query: { me: '1' } });
+    if (t.mode === 'all' || t.mode === 'teachers') t.data = {};
+    else if (t.mode === 'me') t.data = await api('GET', '/api/schedule', { query: { me: '1' } });
     else t.data = await api('GET', '/api/schedule', { query: { class: t.cls } });
   } catch (e) { toast(e.message); }
   render();
@@ -1000,7 +1009,11 @@ document.addEventListener('input', ev => {
 });
 document.addEventListener('change', ev => {
   const t = ev.target;
-  if (t.id === 'ttcls' && t.value) { S.tt.mode = 'cls'; S.tt.cls = t.value; loadTT(); }
+  if (t.id === 'ttcls' && t.value) {
+    if (t.value === '__all') S.tt.mode = 'all'; else if (t.value === '__t') S.tt.mode = 'teachers';
+    else { S.tt.mode = 'cls'; S.tt.cls = t.value; }
+    loadTT();
+  }
   else if (t.id === 'fscls') { S.files.scls = t.value; render(); }
   else if (t.id === 'fccls') { S.files.ccls = t.value; render(); }
   else if (t.id === 'fdcls') { S.files.dcls = t.value; render(); }
