@@ -532,7 +532,8 @@ def h_report_file(ctx, q, b):
         cls = q.get("class") or None
         if cls and not any(c["name"] == cls for c in db.classes()):
             return err(404, "រកមិនឃើញថ្នាក់")
-        rep = reports.daily(db, d, cls)
+        part = q.get("part") if q.get("part") in ("classes", "teachers") else None
+        rep = reports.daily(db, d, cls, part)
     elif kind == "myscores":
         a = _own_assignment(ctx, q.get("aid"))
         e = db.exam(int(q.get("exam") or 0))

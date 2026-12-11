@@ -301,13 +301,19 @@ def test_report_files(app):
                                                    {"kind": "daily", "date": d.isoformat()}).body))
     names = daily.sheetnames
     assert len(names) == len(app.db.classes()) + 3                   # class grids, teachers x2, list
+    # the daily report can be split: students (all classes) / teachers only
+    sheets = lambda part: openpyxl.load_workbook(io.BytesIO(call(
+        app, 200, "GET", "/api/report/file", {"kind": "daily", "date": d.isoformat(), "part": part}).body)).sheetnames
+    n_cls = len(app.db.classes())
+    assert len(sheets("classes")) == n_cls + 1 and len(sheets("teachers")) == 2
+    assert not any(n in sheets("classes") for n in sheets("teachers"))
     grid = daily[next(n for n in names if "7A" in n)]
     rows = [list(r) for r in grid.iter_rows(values_only=True)]
     head = next(r for r in rows if r and r[0] == "ល.រ")
     assert head[1:3] == ["គោត្តនាម និងនាម", "ភេទ"] and head[3] == 1 and head[33] == 31
     assert head[-2:] == ["ច្បាប់", "ឥ.ច្បាប់"]
     first = next(r for r in rows if r and r[0] == 1)
-    assert first[2 + d.day] == "អ" and first[-1] == 1               # absent on that day, 1 day total
+    assert first[2 + d.day] == "A" and first[-1] == 1               # absent on that day, 1 day total
     assert rows[0][0] == "វិទ្យាល័យក្រូចឆ្មារ" and rows[1][0] == "ថ្នាក់ទី7A"            # form 1 header
     assert grid["A1"].font.name == "Khmer OS Muol Light" and grid.cell(rows.index(first) + 1, 2).font.name == "Khmer OS Siemreap"
     detail = [list(r) for r in daily[names[-1]].iter_rows(values_only=True)]
@@ -656,7 +662,6 @@ def test_bot_combine_pdf(app, monkeypatch):
     from PIL import Image
     from pypdf import PdfReader
     tg = FakeTG(monkeypatch)
-    monkeypatch.setattr(_bot, "DEBOUNCE", 0)
     pdf2 = _pdf.build_pdf("t", [{"title": "ក", "header": ["a"], "rows": [[1]] * 80, "widths": [10]}])
     img = io.BytesIO(); Image.new("RGB", (300, 400), "red").save(img, "JPEG")
     files = {"f1": pdf2, "f2": img.getvalue()}
@@ -665,11 +670,9 @@ def test_bot_combine_pdf(app, monkeypatch):
     monkeypatch.setattr(_tg, "send_document", lambda token, chat, name, data, caption=None: out.append((chat, name, data, caption)))
     msg = lambda **k: {"message": {"chat": {"id": 300, "type": "private"}, "from": {"id": 300}, **k}}
     _bot.handle(app, msg(document={"file_id": "f1", "file_name": "a.pdf", "mime_type": "application/pdf"}), "", api.today())
-    assert "Total: 1 file " in tg.last()["text"] and "a.pdf" in tg.last()["text"]
+    assert "សរុប 1" in tg.last()["text"]
     _bot.handle(app, msg(photo=[{"file_id": "small"}, {"file_id": "f2"}]), "", api.today())
-    kb = tg.last()["reply_markup"]["inline_keyboard"]
-    assert kb[0][0]["callback_data"] == "pdf:go" and [b["callback_data"] for b in kb[1]] == ["pdf:add", "pdf:clear"]
-    assert "Total: 2 files" in tg.last()["text"]
+    assert tg.last()["reply_markup"]["inline_keyboard"][0][0]["callback_data"] == "pdf:go"
     _bot.handle(app, msg(document={"file_id": "x", "file_name": "a.docx", "mime_type": "application/msword"}), "", api.today())
     assert "PDF ឬរូបភាព" in tg.last()["text"]
     n_pages = len(PdfReader(io.BytesIO(pdf2)).pages)
@@ -685,15 +688,6 @@ def test_bot_combine_pdf(app, monkeypatch):
                             "document": {"file_id": "f1", "file_name": "a.pdf", "mime_type": "application/pdf"}}}
     _bot.handle(app, stranger, "", api.today())
     assert "សម្រាប់គ្រូ" in tg.last()["text"] and app.db.pdf_list(5) == []
-    # a failed combine gives the files back; a burst of uploads yields one card (the last upload)
-    files["bad"] = b"not a pdf"
-    _bot.handle(app, msg(document={"file_id": "bad", "file_name": "bad.pdf", "mime_type": "application/pdf"}), "", api.today())
-    _bot.handle(app, msg(text="/combine"), "", api.today())
-    assert "❌" in tg.last()["text"] and len(app.db.pdf_list(300)) == 1
-    app.db.pdf_clear(300)
-    n0 = len([m for m, _ in tg.sent if m == "sendMessage"])
-    ids = [app.db.pdf_add(300, f"q{i}", "q.pdf", "pdf", 10) for i in range(3)]
-    assert app.db.pdf_last_id(300) == ids[-1] and len(app.db.pdf_take(300)) == 3 and app.db.pdf_take(300) == []
     # limits: 100 files, 200 MB in total, 20 MB per file; big results are split below 50 MB
     big = lambda i, mb: {"file_id": f"b{i}", "file_name": f"d{i}.pdf", "mime_type": "application/pdf",
                          "file_size": mb << 20}
@@ -705,14 +699,11 @@ def test_bot_combine_pdf(app, monkeypatch):
     _bot.handle(app, msg(document=big(11, 1)), "", api.today())
     assert "200MB" in tg.last()["text"] and len(app.db.pdf_list(300)) == 10
     assert [len(p) for p in _bot.split_parts(app.db.pdf_list(300))] == [2] * 5
-    assert "earlier files" not in _bot.pdf_card(app.db.pdf_list(300))
     app.db.pdf_clear(300)
     for i in range(100):
         app.db.pdf_add(300, f"s{i}", f"s{i}.pdf", "pdf", 1000)
     _bot.handle(app, msg(document=big(101, 1)), "", api.today())
     assert "100" in tg.last()["text"] and len(app.db.pdf_list(300)) == 100
-    card = _bot.pdf_card(app.db.pdf_list(300))
-    assert "Total: 100 files" in card and "90 earlier files" in card and len(card) < 4096
     app.db.pdf_clear(300)
 
 

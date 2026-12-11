@@ -945,16 +945,6 @@ class DB:
                              "VALUES(?,?,?,?,?,?) RETURNING id",
                              (chat_id, file_id, name, kind, now_iso(), size or 0)).fetchone()["id"]
 
-    def pdf_last_id(self, chat_id):
-        r = self.q1("SELECT MAX(id) m FROM pdf_queue WHERE chat_id=?", (chat_id,))
-        return r["m"] if r else None
-
-    def pdf_take(self, chat_id):
-        """Claim the whole queue atomically (a second click on COMBINE finds it empty)."""
-        with self.conn() as c:
-            rows = c.execute("DELETE FROM pdf_queue WHERE chat_id=? RETURNING *", (chat_id,)).fetchall()
-        return sorted((dict(r) for r in rows), key=lambda r: r["id"])
-
     def pdf_status_msg(self, chat_id, message_id=None):
         """Get (message_id=None) or set the id of the 'Files uploaded' card shown to this chat."""
         if message_id is None:

@@ -41,7 +41,7 @@ def _month_range(ym):
 
 # ---------------------------------------------------------------- report builders
 KH_DIGITS = str.maketrans("0123456789", "០១២៣៤៥៦៧៨៩")
-MARK = {"A": "អ", "E": "ច"}           # cell marks: absent without / with permission
+MARK = {"A": "A", "E": "P"}           # cell marks: A = absent, P = permission (ច្បាប់)
 
 
 def _khdate(d):
@@ -66,7 +66,7 @@ def teacher_grid(db, d):
                     [MARK.get(m.get(x), "") for x in range(1, days + 1)] +
                     [sum(1 for v in m.values() if v == "E") or "", sum(1 for v in m.values() if v == "A") or ""])
     return {"title": f"បញ្ជីអវត្តមានលោកគ្រូ អ្នកគ្រូ ខែ{MONTHS[d.month]} ឆ្នាំ{str(d.year).translate(KH_DIGITS)}",
-            "subtitle": f"បុគ្គលិកសរុប {len(rows)} នាក់ · ច = ច្បាប់ · អ = ឥតច្បាប់ · គិតដល់ {d.day:02d}/{d.month:02d}/{d.year}",
+            "subtitle": f"បុគ្គលិកសរុប {len(rows)} នាក់ · P = ច្បាប់ · A = ឥតច្បាប់ · គិតដល់ {d.day:02d}/{d.month:02d}/{d.year}",
             "header": ["ល.រ", "គោត្តនាម និងនាម", "ភេទ", "តួនាទី"] + [str(x) for x in range(1, days + 1)] +
                       ["ច្បាប់", "ឥ.ច្បាប់"],
             "rows": rows, "widths": [5, 24, 5, 18] + [4] * days + [8, 8], "font_size": 7,
@@ -103,18 +103,22 @@ def _absence_list(db, a, z, cls=None, title=None):
             "widths": [12, 7, 5, 24, 5, 12, 15, 20, 11], "align_left": {3, 7}}
 
 
-def daily(db, d, cls=None):
+def daily(db, d, cls=None, part=None):
     """Daily report on the school's forms: form 1 for every class (this month, filled up to
     this day), form 2 (teachers' signature sheet of this day), then today's absences by hour."""
     iso = d.isoformat()
+    if part == "teachers":                        # teachers only: signature sheet + lessons by hour
+        return {"title": f"របាយការណ៍គ្រូប្រចាំថ្ងៃ {iso}", "file": f"daily_teachers_{iso}", "landscape": True,
+                "sections": [_forms.teacher_section(db, d), teacher_lessons_day(db, d)]}
     classes = [cls] if cls else [c["name"] for c in db.classes()]
     sections = [_forms.student_section(db, c, d, d) for c in classes]
-    if not cls:
+    if not cls and part is None:                  # no choice made: everything (older behaviour)
         sections.append(_forms.teacher_section(db, d))
         sections.append(teacher_lessons_day(db, d))
     sections.append(_absence_list(db, iso, iso, cls))
-    return {"title": f"របាយការណ៍ប្រចាំថ្ងៃ {iso}", "file": f"daily_{cls + '_' if cls else ''}{iso}",
-            "landscape": True, "sections": sections}
+    tag = cls + "_" if cls else ("classes_" if part == "classes" else "")
+    return {"title": f"របាយការណ៍សិស្សប្រចាំថ្ងៃ {iso}" if part == "classes" else f"របាយការណ៍ប្រចាំថ្ងៃ {iso}",
+            "file": f"daily_{tag}{iso}", "landscape": True, "sections": sections}
 
 
 def _full_marks(cols, mx):

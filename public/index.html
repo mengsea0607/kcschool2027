@@ -64,7 +64,7 @@ input[type=text],input[type=search],input[type=number],select{font:inherit;color
 .srow .nm{flex:1;min-width:0;overflow-wrap:anywhere}
 .seg{display:flex;gap:4px;flex:none}
 .seg button{width:40px;height:40px;border-radius:10px;border:1.5px solid var(--line);background:var(--bg);
-  font-size:17px;cursor:pointer;opacity:.55;padding:0}
+  font-size:17px;font-weight:700;cursor:pointer;opacity:.55;padding:0}
 .seg button.sel{opacity:1}
 .seg button.sel[data-s=P]{background:color-mix(in srgb,var(--p) 20%,transparent);border-color:var(--p)}
 .seg button.sel[data-s=A]{background:color-mix(in srgb,var(--a) 20%,transparent);border-color:var(--a)}
@@ -128,7 +128,7 @@ const $ = (s, r = document) => r.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const KH = '០១២៣៤៥៦៧៨៩';
 const kh = x => String(x).replace(/\d/g, d => KH[d]);
-const ICON = {P:'✅', A:'❌', L:'🕒', E:'📝'};
+const ICON = {P:'✅', A:'A', L:'🕒', E:'P'};   // A = អវត្តមាន, P = ច្បាប់
 const LABEL = {P:'មក', A:'អវត្តមាន', L:'យឺត', E:'ច្បាប់'};
 const SESS = {am:'🌅 ព្រឹក ៧-១១', pm:'🌇 រសៀល ១-៥'};
 const MONTHS = ['','មករា','កុម្ភៈ','មីនា','មេសា','ឧសភា','មិថុនា','កក្កដា','សីហា','កញ្ញា','តុលា','វិច្ឆិកា','ធ្នូ'];
@@ -557,9 +557,9 @@ function viewFiles() {
     h += `</div>`;
   }
   if (m.is_admin) {
-    h += `<div class="card"><b>📅 របាយការណ៍ប្រចាំថ្ងៃ</b><div class="muted small">ទម្រង់សាលា៖ អវត្តមានសិស្សតាមថ្នាក់ (១-៣១ · ច្បាប់ · ឥ.ច្បាប់) · បញ្ជីសម្រង់អវត្តមានគ្រូប្រចាំថ្ងៃ · បញ្ជីតាមម៉ោង</div>
-      <select id="fdcls" style="margin-top:8px"><option value="">គ្រប់ថ្នាក់ + គ្រូ</option>${allClasses().map(c => `<option ${c === f.dcls ? 'selected' : ''}>${c}</option>`).join('')}</select>
-      ${dateNav(f.date, 'fday')}${dlButtons(f.dcls ? { kind: 'daily', date: f.date, class: f.dcls } : { kind: 'daily', date: f.date })}</div>`;
+    h += `<div class="card"><b>📅 របាយការណ៍ប្រចាំថ្ងៃ</b><div class="muted small">ជ្រើស «គ្រប់ថ្នាក់» ឬ ថ្នាក់ណាមួយ សម្រាប់អវត្តមានសិស្ស (១-៣១ · ច្បាប់ · ឥ.ច្បាប់ · បញ្ជីតាមម៉ោង) ឬ «គ្រូ» សម្រាប់បញ្ជីអវត្តមានគ្រូប្រចាំថ្ងៃ</div>
+      <select id="fdcls" style="margin-top:8px"><option value="">🎓 គ្រប់ថ្នាក់ (សិស្ស)</option><option value="__t" ${f.dcls === '__t' ? 'selected' : ''}>👩‍🏫 គ្រូ (អវត្តមានគ្រូ)</option>${allClasses().map(c => `<option ${c === f.dcls ? 'selected' : ''}>${c}</option>`).join('')}</select>
+      ${dateNav(f.date, 'fday')}${dlButtons(f.dcls === '__t' ? { kind: 'daily', date: f.date, part: 'teachers' } : f.dcls ? { kind: 'daily', date: f.date, class: f.dcls } : { kind: 'daily', date: f.date, part: 'classes' })}</div>`;
     h += `<div class="card"><b>🗓 របាយការណ៍ប្រចាំខែ (គ្រប់ថ្នាក់)</b><div class="muted small">អវត្តមានសិស្សតាមថ្នាក់ពេញខែ · បញ្ជីគ្រូគ្រប់ថ្ងៃសិក្សា · សង្ខេប</div>${monthPicker(f.ym, 'fym')}${dlButtons({ kind: 'monthly', ym: f.ym })}</div>`;
   }
   if (m.classes.length) {

@@ -17,8 +17,8 @@ OFFICE = "ការិយាល័យអប់រំយុវជននិងក�
 TOWN = "ក្រូចឆ្មារ"
 SCHOOL_YEAR_START_MONTH = 10            # school year 2026-2027 starts in October 2026
 KH = str.maketrans("0123456789", "០១២៣៤៥៦៧៨៩")
-MARK = {"A": "អ", "E": "ច"}               # students: absent without / with permission
-TMARK = {"P": "មក", "L": "យឺត", "E": "ច្បាប់", "A": "អ"}
+MARK = {"A": "A", "E": "P"}               # cells: A = absent, P = permission (ច្បាប់)
+TMARK = {"P": "មក", "L": "យឺត", "E": "P", "A": "A"}
 SEX = {"ប": "ប្រុស", "ស": "ស្រី"}
 STAFF_RANK = {"នាយក": 0, "នាយករង": 1, "នាយិការង": 1, "លេខា": 2}
 NOT_A_JOB = {"", "ប្រធានក្រុម", "អនុប្រធាន"}   # group leaders teach: their job is បង្រៀន
