@@ -29,7 +29,7 @@ class _Doc(FPDF):
         self.add_font("lat", "", f("NotoSans-Regular.ttf"))
         self.add_font("lat", "B", f("NotoSans-Bold.ttf"))
         self.set_fallback_fonts(["lat", "kh"], exact_match=False)
-        self.set_text_shaping(True)
+        self.set_text_shaping(True, script="khmr", language="khm")   # Latin letters before Khmer must not break the clusters
         self.set_auto_page_break(True, margin=12)
         self.set_margins(10, 10, 10)
         self.set_title(title)
