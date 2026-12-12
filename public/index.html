@@ -727,9 +727,39 @@ function dataTeachers() {
     <span class="nm"><b>${esc(t.name)}</b> ${t.admin ? '🛡' : ''}<div class="muted small">${esc([t.role, t.homeroom ? '⭐' + t.homeroom : '', t.sex].filter(Boolean).join(' · '))}${t.teaches.length ? ' · ' + esc(t.teaches.slice(0, 4).join(', ')) + (t.teaches.length > 4 ? '…' : '') : ''}</div></span>
     <span class="small">${t.linked ? '✅' : ''}</span></div>`).join('') + `</div>`;
 }
+function dataTTTeacher() {
+  const D = S.data, m = S.me, ts = D.teachers || [], subs = D.subjects || [];
+  let h = `<select id="dttteacher">${ts.map(t => `<option value="${t.id}" ${t.id === D.ttteacher ? 'selected' : ''}>${esc(t.name)}</option>`).join('')}</select>
+    <p class="muted small">ចុចលើក្រឡា ដើម្បីបន្ថែម ឬលុបម៉ោងបង្រៀនរបស់គ្រូ (រើសថ្នាក់ និងមុខវិជ្ជា)</p>`;
+  if (!D.ttt || !subs.length) return h + `<div class="spin">កំពុងផ្ទុក…</div>`;
+  const items = w => ((D.ttt.items || {})[w] || {});
+  if (D.tcell) {
+    const c = D.tcell, cur = items(c.weekday)[c.period] || [];
+    h += `<div class="card"><b>${esc(D.ttt.title)} · ${esc(m.weekdays[c.weekday])} · ម៉ោង ${hoursOf([c.period])}</b>` +
+      (cur.length ? `<div style="margin-top:6px">` + cur.map(x => `<div class="row" style="margin-top:4px"><span class="grow">${esc(x.class)} · ${esc(x.subject)}</span>
+        <button class="chip" data-act="dtdelles" data-cls="${esc(x.class)}">🗑 លុប</button></div>`).join('') + `</div>` : `<div class="muted small" style="margin-top:6px">ម៉ោងនេះទំនេរ</div>`) +
+      `<select id="ftc_cls" style="margin-top:8px"><option value="">— ថ្នាក់ —</option>${allClasses().map(x => `<option>${esc(x)}</option>`).join('')}</select>
+      <select id="ftc_code" style="margin-top:8px"><option value="">— មុខវិជ្ជា —</option>${subs.map(x => `<option value="${x.code}">${esc(x.name)} (${x.code})</option>`).join('')}</select>
+      <div class="row" style="margin-top:8px"><button class="btn grow" data-act="dtcsave">💾 បន្ថែម/ប្តូរម៉ោងនេះ</button><button class="btn ghost" data-act="dcancel">បិទ</button></div></div>`;
+  }
+  const W = [1, 2, 3, 4, 5, 6];
+  h += `<table class="tt"><tr><th class="pc"></th>${W.map(w => `<th>${esc(m.weekdays[w])}</th>`).join('')}</tr>`;
+  for (let p = 1; p <= 8; p++) {
+    if (p === 1) h += `<tr class="sep"><td colspan="7">${SESS.am}</td></tr>`;
+    if (p === 5) h += `<tr class="sep"><td colspan="7">${SESS.pm}</td></tr>`;
+    h += `<tr><td class="pc"><b>${hoursOf([p])}</b></td>` + W.map(w => {
+      const c = items(w)[p] || [];
+      return `<td data-act="dtcell" data-w="${w}" data-p="${p}" style="cursor:pointer">${c.length ? c.map(x => `<div>${esc(x.class)}</div><div class="muted" style="font-size:9px">${esc(x.subject)}</div>`).join('') : '<span class="muted">+</span>'}</td>`;
+    }).join('') + `</tr>`;
+  }
+  return h + `</table>`;
+}
 function dataTT() {
   const D = S.data, m = S.me, cls = D.ttcls || allClasses()[0];
-  let h = `<select id="dttcls">${allClasses().map(c => `<option ${c === cls ? 'selected' : ''}>${c}</option>`).join('')}</select>
+  const modes = `<div class="row wrap" style="margin-bottom:8px"><button class="chip ${D.ttmode !== 'teacher' ? 'on' : ''}" data-act="dttmode" data-m="cls">🏫 តាមថ្នាក់</button>
+    <button class="chip ${D.ttmode === 'teacher' ? 'on' : ''}" data-act="dttmode" data-m="teacher">👩‍🏫 តាមគ្រូ</button></div>`;
+  if (D.ttmode === 'teacher') return modes + dataTTTeacher();
+  let h = modes + `<select id="dttcls">${allClasses().map(c => `<option ${c === cls ? 'selected' : ''}>${c}</option>`).join('')}</select>
     <p class="muted small">ចុចលើក្រឡាដើម្បីកែ មុខវិជ្ជា និងគ្រូ</p>`;
   if (D.cell) {
     const c = D.cell, subs = D.subjects || [], ts = D.teachers || [];
@@ -792,7 +822,10 @@ async function loadData() {
       if (!D.teachers || D.tab === 'teachers') { const r = await api('GET', '/api/data/teachers'); D.teachers = r.teachers; D.roles = r.roles; }
       if (D.tab === 'tt') {
         if (!D.subjects) D.subjects = (await api('GET', '/api/data/subjects')).subjects;
-        D.ttcls = D.ttcls || allClasses()[0]; D.tt = await api('GET', '/api/schedule', { query: { class: D.ttcls } });
+        if (D.ttmode === 'teacher') {
+          D.ttteacher = D.ttteacher || (D.teachers[0] || {}).id;
+          D.ttt = D.ttteacher ? await api('GET', '/api/schedule', { query: { teacher: D.ttteacher } }) : null;
+        } else { D.ttcls = D.ttcls || allClasses()[0]; D.tt = await api('GET', '/api/schedule', { query: { class: D.ttcls } }); }
       }
     } else if (D.tab === 'subjects') { D.subjects = (await api('GET', '/api/data/subjects')).subjects; }
   } catch (e) { toast(e.message); }
@@ -802,11 +835,11 @@ const fileB64 = f => new Promise((ok, bad) => { const r = new FileReader(); r.on
 const val = id => ($('#' + id) ? $('#' + id).value.trim() : '');
 
 const DATA_ACTS = new Set(['dtab', 'dcancel', 'dsnew', 'dsedit', 'dssave', 'dsdel', 'dtnew', 'dtedit', 'dtsave', 'dtdel',
-  'dcell', 'dcsave', 'dsubnew', 'dsubedit', 'dsubsave', 'dsubdel', 'dpsave', 'dimport']);
+  'dcell', 'dcsave', 'dttmode', 'dtcell', 'dtcsave', 'dtdelles', 'dsubnew', 'dsubedit', 'dsubsave', 'dsubdel', 'dpsave', 'dimport']);
 async function dataAction(act, el) {
   const D = S.data;
   if (act === 'dtab') { Object.assign(D, { tab: el.dataset.t, edit: null, cell: null, importMsg: '' }); render(); return loadData(); }
-  if (act === 'dcancel') { D.edit = null; D.cell = null; return render(); }
+  if (act === 'dcancel') { D.edit = null; D.cell = null; D.tcell = null; return render(); }
   if (act === 'dsnew') { D.edit = { class: D.cls }; return render(); }
   if (act === 'dsedit') { D.edit = { ...D.students.find(s => s.id === +el.dataset.id), class: D.cls }; render(); return window.scrollTo(0, 0); }
   if (act === 'dssave') {
@@ -830,6 +863,23 @@ async function dataAction(act, el) {
   if (act === 'dcsave') {
     await api('POST', '/api/data/cell', { body: { class: D.ttcls, weekday: D.cell.weekday, period: D.cell.period, code: val('fc_code'), teacher_id: val('fc_teacher') } });
     toast('✅ បានកែកាលវិភាគ'); D.cell = null; return loadData();
+  }
+  if (act === 'dttmode') { D.ttmode = el.dataset.m; D.cell = D.tcell = null; return loadData(); }
+  if (act === 'dtcell') { D.tcell = { weekday: +el.dataset.w, period: +el.dataset.p }; render(); return window.scrollTo(0, 0); }
+  if (act === 'dtcsave') {
+    const c = D.tcell, body = { teacher_id: D.ttteacher, weekday: c.weekday, period: c.period, class: val('ftc_cls'), code: val('ftc_code') };
+    if (!body.class || !body.code) return toast('សូមជ្រើសថ្នាក់ និងមុខវិជ្ជា');
+    try { await api('POST', '/api/data/tcell', { body }); }
+    catch (e) {
+      if (e.status !== 409 || !(await askConfirm(e.message + ' — ជំនួសដែរឬទេ?'))) { if (e.status !== 409) throw e; return; }
+      await api('POST', '/api/data/tcell', { body: { ...body, force: true } });
+    }
+    toast('✅ បានកែកាលវិភាគ'); D.tcell = null; return loadData();
+  }
+  if (act === 'dtdelles') {
+    if (!(await askConfirm('លុបម៉ោងនេះ? (ថ្នាក់ ' + el.dataset.cls + ' នឹងទំនេរក្នុងម៉ោងនេះ)'))) return;
+    await api('POST', '/api/data/cell', { body: { class: el.dataset.cls, weekday: D.tcell.weekday, period: D.tcell.period, code: '', teacher_id: null } });
+    toast('🗑 បានលុប'); D.tcell = null; return loadData();
   }
   if (act === 'dsubnew') { D.edit = { isNew: true, ord: 100, core: true }; return render(); }
   if (act === 'dsubedit') { D.edit = { ...D.subjects.find(s => s.code === el.dataset.code) }; render(); return window.scrollTo(0, 0); }
@@ -1018,6 +1068,7 @@ document.addEventListener('change', ev => {
   else if (t.id === 'fccls') { S.files.ccls = t.value; render(); }
   else if (t.id === 'fdcls') { S.files.dcls = t.value; render(); }
   else if (t.id === 'dcls') { S.data.cls = t.value; S.data.edit = null; loadData(); }
+  else if (t.id === 'dttteacher') { S.data.ttteacher = +t.value; S.data.tcell = null; S.data.ttt = null; loadData(); }
   else if (t.id === 'dttcls') { S.data.ttcls = t.value; S.data.cell = null; S.data.tt = null; loadData(); }
   else if (['lvfrom', 'lvto', 'lvreason'].includes(t.id)) { S.leave[t.id.slice(2)] = t.value; if (t.id === 'lvfrom' && val('lvto') < t.value) { $('#lvto').value = t.value; S.leave.to = t.value; } }
   else if (t.dataset && t.dataset.act === 'tall') { S.ta.all = t.checked; loadTAtt(); }

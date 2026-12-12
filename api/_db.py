@@ -492,13 +492,13 @@ class DB:
         return out
 
     def teacher_timetable(self, tid):
-        """{weekday: {period: [{class, subject}]}}"""
+        """{weekday: {period: [{class, subject, code}]}}"""
         out = {}
-        for r in self.q("SELECT class_name, weekday, period, subject FROM schedule WHERE teacher_id=? "
+        for r in self.q("SELECT class_name, weekday, period, subject, code FROM schedule WHERE teacher_id=? "
                         "ORDER BY weekday, period, class_name",
                         (tid,)):
             out.setdefault(r["weekday"], {}).setdefault(r["period"], []).append(
-                {"class": r["class_name"], "subject": r["subject"]})
+                {"class": r["class_name"], "subject": r["subject"], "code": r["code"]})
         return out
 
     def teacher_day(self, tid, weekday):

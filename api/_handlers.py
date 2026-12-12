@@ -463,6 +463,20 @@ def h_schedule(ctx, q, b):
                      for p, items in per.items()} for wd, per in tt.items()}
         return Resp(200, {"title": ctx.teacher["name"], "mode": "teacher", "grid": grid,
                           "weekdays": WEEKDAYS})
+    if q.get("teacher"):                                  # admins: any teacher's timetable (editable)
+        if not ctx.is_admin:
+            return err(403, "សម្រាប់អ្នកគ្រប់គ្រង")
+        try:
+            t = db.teacher(int(q["teacher"]))
+        except (TypeError, ValueError):
+            t = None
+        if not t:
+            return err(404, "រកមិនឃើញគ្រូ")
+        tt = db.teacher_timetable(t["id"])
+        grid = {wd: {p: " · ".join(f"{x['class']} {x['subject']}" for x in items)
+                     for p, items in per.items()} for wd, per in tt.items()}
+        return Resp(200, {"title": t["name"], "mode": "teacher", "grid": grid, "items": tt,
+                          "weekdays": WEEKDAYS})
     cls = q.get("class", "")
     if not any(c["name"] == cls for c in db.classes()):
         return err(404, "រកមិនឃើញថ្នាក់")
@@ -875,6 +889,38 @@ def h_data_cell(ctx, q, b):
     return Resp(200, {"ok": True})
 
 
+def h_data_tcell(ctx, q, b):
+    """Timetable by teacher: give {teacher_id} the lesson {class, code} at {weekday, period}.
+    Asks for `force` when the class slot belongs to another teacher or the teacher is already busy."""
+    if (e := _admin_only(ctx)):
+        return e
+    try:
+        tid, wd, p = int(b.get("teacher_id")), int(b.get("weekday")), int(b.get("period"))
+    except (TypeError, ValueError):
+        return err(400, "ទិន្នន័យមិនត្រឹមត្រូវ")
+    cls = _class_name(b.get("class"))
+    code = _clean(b.get("code"), 10).lower()
+    if not cls or not code or wd not in WEEKDAYS or p not in PERIOD_TIME or code not in ie.SUBJECT_NAMES:
+        return err(400, "សូមជ្រើសថ្នាក់ និងមុខវិជ្ជា")
+    db = ctx.db
+    t = db.teacher(tid)
+    if not t:
+        return err(404, "រកមិនឃើញគ្រូ")
+    if not b.get("force"):
+        other = db.q1("SELECT t.name FROM schedule s JOIN teachers t ON t.id=s.teacher_id WHERE s.class_name=? "
+                      "AND s.weekday=? AND s.period=? AND s.teacher_id<>?", (cls, wd, p, tid))
+        busy = db.q1("SELECT class_name FROM schedule WHERE teacher_id=? AND weekday=? AND period=? "
+                     "AND class_name<>?", (tid, wd, p, cls))
+        msg = (f"ថ្នាក់ {cls} ម៉ោងនេះមានគ្រូ {other['name']} រួចហើយ" if other else
+               f"{t['name']} មានម៉ោងបង្រៀនថ្នាក់ {busy['class_name']} ក្នុងម៉ោងនេះរួចហើយ" if busy else "")
+        if msg:
+            return Resp(409, {"error": msg, "conflict": True})
+    with db.conn() as c:
+        db.ensure_class(c, cls)
+    db.set_cell(cls, wd, p, code, tid)
+    return Resp(200, {"ok": True})
+
+
 def h_data_subjects(ctx, q, b):
     if (e := _admin_only(ctx)):
         return e
@@ -990,6 +1036,7 @@ ROUTES = {
     ("POST", "/api/data/teacher"): h_data_teacher_save,
     ("POST", "/api/data/teacher/delete"): h_data_teacher_delete,
     ("POST", "/api/data/cell"): h_data_cell,
+    ("POST", "/api/data/tcell"): h_data_tcell,
     ("GET", "/api/data/subjects"): h_data_subjects,
     ("POST", "/api/data/subject"): h_data_subject_save,
     ("POST", "/api/data/subject/delete"): h_data_subject_delete,

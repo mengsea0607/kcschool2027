@@ -541,6 +541,36 @@ def test_leave_request_flow(app):
     assert call(app, 300, "POST", "/api/leave/cancel", body={"id": r2}).status == 200
 
 
+# ---------------------------------------------------------------- timetable by teacher (admins)
+def test_timetable_edit_by_teacher(app):
+    db = app.db
+    free = next((w, p) for w in range(1, 7) for p in range(1, 9)
+                if not db.q1("SELECT 1 FROM schedule WHERE class_name='7A' AND weekday=? AND period=?", (w, p))
+                and not db.q1("SELECT 1 FROM schedule WHERE class_name='7B' AND weekday=? AND period=?", (w, p)))
+    w, p = free
+    tid = app.teachers["ណុប ដេត"]["id"]
+    sched = lambda uid, **q: call(app, uid, "GET", "/api/schedule", q)
+    assert sched(300, teacher=tid).status == 403 and sched(200, teacher=99999).status == 404
+    body = {"teacher_id": tid, "weekday": w, "period": p, "class": "7A", "code": "m"}
+    assert call(app, 300, "POST", "/api/data/tcell", body=body).status == 403          # teachers can't
+    assert call(app, 200, "POST", "/api/data/tcell", body={**body, "code": ""}).status == 400
+    assert call(app, 200, "POST", "/api/data/tcell", body=body).status == 200
+    r = sched(200, teacher=tid).body
+    assert {"class": "7A", "subject": "គណិតវិទ្យា", "code": "m"} in r["items"][w][p]
+    assert db.class_timetable("7A")[w][p]["teacher"] == "ណុប ដេត"
+    # the same teacher in another class at the same hour: asks first, `force` overrides
+    c = call(app, 200, "POST", "/api/data/tcell", body={**body, "class": "7B"})
+    assert c.status == 409 and c.body["conflict"]
+    assert call(app, 200, "POST", "/api/data/tcell", body={**body, "class": "7B", "force": True}).status == 200
+    # delete a lesson through the class cell endpoint
+    assert call(app, 200, "POST", "/api/data/cell", body={"class": "7B", "weekday": w, "period": p, "code": ""}).status == 200
+    assert [x["class"] for x in sched(200, teacher=tid).body["items"][w][p]] == ["7A"]
+    # taking a slot that belongs to another teacher also asks first
+    other = next(t["id"] for t in db.all_teachers() if t["id"] != tid)
+    c = call(app, 200, "POST", "/api/data/tcell", body={**body, "teacher_id": other})
+    assert c.status == 409 and "ណុប ដេត" in c.body["error"]
+
+
 # ---------------------------------------------------------------- timetable downloads
 def test_timetable_downloads(app):
     from pypdf import PdfReader
