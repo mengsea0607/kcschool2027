@@ -103,13 +103,13 @@ def _absence_list(db, a, z, cls=None, title=None):
             "widths": [12, 7, 5, 24, 5, 12, 15, 20, 11], "align_left": {3, 7}}
 
 
-def daily(db, d, cls=None, part=None):
+def daily(db, d, cls=None, part=None, style="class"):
     """Daily report on the school's forms: form 1 for every class (this month, filled up to
     this day), form 2 (teachers' signature sheet of this day), then today's absences by hour."""
     iso = d.isoformat()
     if part == "teachers":                        # teachers only: signature sheet + lessons by hour
         return {"title": f"របាយការណ៍គ្រូប្រចាំថ្ងៃ {iso}", "file": f"daily_teachers_{iso}", "landscape": True,
-                "sections": [_forms.teacher_section(db, d), teacher_lessons_day(db, d)]}
+                "sections": [_forms.teacher_section(db, d, style), teacher_lessons_day(db, d)]}
     classes = [cls] if cls else [c["name"] for c in db.classes()]
     sections = [_forms.student_section(db, c, d, d) for c in classes]
     if not cls and part is None:                  # no choice made: everything (older behaviour)
@@ -144,6 +144,21 @@ def my_scores(db, a, exam):
                           "rows": rows, "widths": [6, 40, 8] + [18] * len(parts), "align_left": {1},
                           "signatures": [("បានឃើញ និងឯកភាព", "នាយកសាលា"),
                                          (f"ធ្វើនៅ{SCHOOL} {_khdate(dt.date.today())}", "គ្រូមុខវិជ្ជា")]}]}
+
+
+def monthly_teachers(db, ym, style="class", today=None):
+    """Teachers only, the whole month: the day-1..31 grid, then the daily sheet of every school day."""
+    first, last = (dt.date.fromisoformat(x) for x in _month_range(ym))
+    upto = min(last, today or dt.date.today())
+    school_days = {r["weekday"] for r in db.q("SELECT DISTINCT weekday FROM schedule")}
+    sections = [teacher_grid(db, upto)]
+    day = first
+    while day <= upto:
+        if day.isoweekday() in school_days:
+            sections.append(_forms.teacher_section(db, day, style))
+        day += dt.timedelta(days=1)
+    return {"title": f"របាយការណ៍គ្រូប្រចាំខែ {_month_name(ym)}", "file": f"monthly_teachers_{ym}",
+            "landscape": True, "sections": sections}
 
 
 def monthly(db, ym, today=None):
@@ -413,5 +428,5 @@ def to_xlsx(rep):
     return buf.getvalue()
 
 
-__all__ = ["daily", "my_scores", "teacher_grid", "monthly", "class_month", "score_sheet", "qr_svg", "qr_cards", "to_pdf",
+__all__ = ["daily", "monthly_teachers", "my_scores", "teacher_grid", "monthly", "class_month", "score_sheet", "qr_svg", "qr_cards", "to_pdf",
            "to_xlsx", "STATUSES"]

@@ -4,6 +4,7 @@
   Form 2 (teachers): one day - signature sheet of civil servants by teaching hour
 """
 import calendar
+import re
 import datetime as dt
 
 import openpyxl
@@ -76,35 +77,59 @@ def student_form_data(db, cls, d, upto):
     return {"cls": cls, "d": d, "days": days, "sundays": sundays, "rows": rows, "girls": girls}
 
 
-def teacher_form_data(db, d):
+SUB = str.maketrans("0123456789", "₀₁₂₃₄₅₆₇₈₉")
+FREE = "ទំ"                                # free hour (ម៉ោងទំនេរ) of a teaching teacher
+
+
+def code_label(code, cls):
+    """Schedule code + class as on the school's sheet: 'k1' + '12D' -> 'K₁12D', 'ag4' + '8B' -> 'Ag₄8B'."""
+    m = re.match(r"([a-z]+)(.*)", (code or "").lower())
+    if not m:
+        return cls
+    return m.group(1).capitalize() + m.group(2).translate(SUB) + cls
+
+
+def teacher_form_data(db, d, style="class"):
+    """Rows of the daily teacher sheet. style: 'class' -> the class name in each lesson cell,
+    'code' -> subject code + class (K₁12D). Teachers without a lesson that day are left out (office staff stay); a
+    teaching teacher (not office staff) gets 'ទំ' in the hours of the day with no lesson."""
     iso, wd = d.isoformat(), d.isoweekday()
-    lessons = {(r["teacher_id"], r["period"]): r["class_name"] for r in db.q(
-        "SELECT teacher_id, period, class_name FROM schedule WHERE weekday=? AND teacher_id IS NOT NULL", (wd,))}
+    rows_db = db.q("SELECT teacher_id, period, class_name, code FROM schedule WHERE weekday=?", (wd,))
+    lessons = {(r["teacher_id"], r["period"]): (r["class_name"], r["code"]) for r in rows_db if r["teacher_id"]}
+    active = {r["period"] for r in rows_db}                      # hours the school teaches that day
     selfm = db.self_att_map(iso)
     sess = {(tid, s): st for s in ("am", "pm") for tid, st in db.teacher_status_map(iso, s).items()}
     leave = {r["teacher_id"]: r["reason"] for r in db.q(
         "SELECT teacher_id, reason FROM leave_requests WHERE status='approved' AND date_from<=? AND date_to>=?",
         (iso, iso))}
     rows, absent, excused = [], 0, 0
-    for i, t in enumerate(staff_order(db.all_teachers()), 1):
+    for t in staff_order(db.all_teachers()):
         tid = t["id"]
         teaches = any((tid, p) in lessons for p in PERIOD_TIME)
+        marked = tid in leave or any(v != "P" for (x, _), v in {**sess, **selfm}.items() if x == tid)
+        office = job(t) != "បង្រៀន"
+        if not teaches and not marked and not office:            # a teacher with no lesson today: not listed
+            continue                                             # (office staff are on every day's sheet)
         cells, late = {}, 0
         for p in sorted(PERIOD_TIME):
             st = selfm.get((tid, p)) or sess.get((tid, SESSION_OF_PERIOD[p]))
             if tid in leave and not st:
                 st = "E"
             if (tid, p) in lessons:
-                cells[p] = (TMARK[st], False) if st else (lessons[(tid, p)], True)   # True: grey hint
+                cls, code = lessons[(tid, p)]
+                hint = code_label(code, cls) if style == "code" else cls
+                cells[p] = (TMARK[st], False) if st else (hint, True)    # True: grey hint
             elif not teaches and st and st != "P":
                 cells[p] = (TMARK[st], False)
+            elif teaches and not office and p in active:
+                cells[p] = (FREE, False)
             late += st == "L" and (tid, p) in lessons
         sts = {v for (x, _), v in sess.items() if x == tid} | {v for (x, _), v in selfm.items() if x == tid}
         is_e, is_a = tid in leave or "E" in sts, "A" in sts
         absent += is_e or is_a
         excused += is_e
-        rows.append({"no": i, "name": t["name"], "sex": SEX.get(t["sex"] or "", t["sex"] or ""), "job": job(t),
-                     "cells": cells, "late": late or "", "letter": "មាន" if tid in leave else "",
+        rows.append({"no": len(rows) + 1, "name": t["name"], "sex": SEX.get(t["sex"] or "", t["sex"] or ""),
+                     "job": job(t), "cells": cells, "late": late or "", "letter": "មាន" if tid in leave else "",
                      "other": (leave.get(tid) or "")[:22] if tid in leave else ("ឥតច្បាប់" if is_a else "")})
     return {"d": d, "rows": rows, "absent": absent, "excused": excused}
 
@@ -363,7 +388,7 @@ def student_section(db, cls, d, upto):
             "draw_xlsx": lambda wb: student_form_xlsx(wb, data)}
 
 
-def teacher_section(db, d):
-    data = teacher_form_data(db, d)
+def teacher_section(db, d, style="class"):
+    data = teacher_form_data(db, d, style)
     return {"title": f"គ្រូ {d}", "draw_pdf": lambda pdf: teacher_form_pdf(pdf, data),
             "draw_xlsx": lambda wb: teacher_form_xlsx(wb, data)}

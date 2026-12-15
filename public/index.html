@@ -297,7 +297,7 @@ function lessonCard(l, i) {
   return `<div class="lesson ${l.can_mark ? '' : 'locked'}" data-act="picklesson" data-i="${i}">
     <div><b>${ptxt(l.periods)}</b> <span class="muted small">${kh(l.time)}</span></div>
     <div class="grow"><b>${esc(l.class)}</b> · ${esc(l.subject || '?')}<div class="muted small">${l.teacher ? '👩‍🏫 ' + esc(l.teacher) : '⚠️ មិនស្គាល់គ្រូ'}</div></div>
-    <div>${l.taken ? '<span class="pill ok">✔️</span>' : (l.can_mark ? '<span class="pill wait">⏳</span>' : '🔒')}</div></div>`;
+    <div>${l.taken ? '<span class="pill ok">✔️</span>' : (l.can_mark ? (l.in_time ? '<span class="pill wait">⏳</span>' : '⏰') : '🔒')}</div></div>`;
 }
 
 /* ---------- home ---------- */
@@ -313,9 +313,9 @@ function viewHome() {
     h += `</div>`;
   }
   if (m.teacher && m.my_day.length && m.weekday !== 7) {
-    h += `<div class="card"><h2 style="margin-top:0">🙋 ចុះវត្តមានរបស់ខ្ញុំ</h2><div class="muted small" style="margin-bottom:4px">ចុចនៅពេលអ្នកចូលបង្រៀនម៉ោងនីមួយៗ</div>` +
+    h += `<div class="card"><h2 style="margin-top:0">🙋 ចុះវត្តមានរបស់ខ្ញុំ</h2><div class="muted small" style="margin-bottom:4px">ចុចនៅពេលអ្នកចូលបង្រៀនម៉ោងនីមួយៗ · ចុចបានតែក្នុងម៉ោងបង្រៀន (⏰ ក្រៅម៉ោងប៊ូតុងត្រូវបិទ)</div>` +
       m.my_day.map((l, i) => `<div class="srow"><span class="nm"><b>${ptxt(l.periods)}</b> · ${esc(l.class)}<div class="muted small">${kh(l.time)} · ${esc(l.subject || '')}</div></span>
-        <div class="seg">${['P', 'L', 'E'].map(k => `<button data-act="selfatt" data-i="${i}" data-s="${k}" class="${l.self === k ? 'sel' : ''}" aria-label="${LABEL[k]}">${ICON[k]}</button>`).join('')}</div></div>`).join('') +
+        <div class="seg">${['P', 'L', 'E'].map(k => `<button data-act="selfatt" data-i="${i}" data-s="${k}" class="${l.self === k ? 'sel' : ''}" aria-label="${LABEL[k]}" ${l.in_time ? '' : 'disabled'}>${ICON[k]}</button>`).join('')}</div></div>`).join('') +
       `<div class="legend"><span>✅ មកបង្រៀន</span><span>🕒 មកយឺត</span><span>📝 សុំច្បាប់</span></div></div>`;
   }
   if (m.is_admin) h += `<div class="card" id="ov"><h2 style="margin-top:0">📊 សង្ខេបថ្ងៃនេះ</h2><div class="spin" style="padding:10px">កំពុងផ្ទុក…</div></div>`;
@@ -364,6 +364,7 @@ function viewAtt() {
   const d = a.data;
   if (!d.has_lessons) return h + `<div class="card muted">គ្មានម៉ោងសិក្សាក្នុងម៉ោងនេះទេ។</div>`;
   if (!d.can_mark) h += `<div class="card small">🔒 នេះមិនមែនជាម៉ោងបង្រៀនរបស់អ្នកទេ — មើលបាន តែមិនអាចចុះអវត្តមានបានទេ។</div>`;
+  if (d.can_mark && d.lock_reason) h += `<div class="card small">⏰ ${esc(d.lock_reason)} — មើលបាន តែមិនអាចកែបានទេ។</div>`;
   h += `<div class="row" style="justify-content:space-between"><span class="pill ${d.taken ? 'ok' : 'wait'}">${d.taken ? '✔️ បានរក្សាទុក' : '⏳ មិនទាន់រក្សាទុក'}</span>
     <button class="chip" data-act="allp" ${d.editable ? '' : 'disabled'}>✅ ទាំងអស់មកដល់</button></div>
     <div class="legend">${Object.keys(ICON).map(k => `<span>${ICON[k]} ${LABEL[k]}</span>`).join('')}</div>
@@ -567,8 +568,11 @@ function viewFiles() {
   }
   if (m.is_admin) {
     h += `<div class="card"><b>📅 របាយការណ៍ប្រចាំថ្ងៃ</b><div class="muted small">ជ្រើស «គ្រប់ថ្នាក់» ឬ ថ្នាក់ណាមួយ សម្រាប់អវត្តមានសិស្ស (១-៣១ · ច្បាប់ · ឥ.ច្បាប់ · បញ្ជីតាមម៉ោង) ឬ «គ្រូ» សម្រាប់បញ្ជីអវត្តមានគ្រូប្រចាំថ្ងៃ</div>
-      <select id="fdcls" style="margin-top:8px"><option value="">🎓 គ្រប់ថ្នាក់ (សិស្ស)</option><option value="__t" ${f.dcls === '__t' ? 'selected' : ''}>👩‍🏫 គ្រូ (អវត្តមានគ្រូ)</option>${allClasses().map(c => `<option ${c === f.dcls ? 'selected' : ''}>${c}</option>`).join('')}</select>
-      ${dateNav(f.date, 'fday')}${dlButtons(f.dcls === '__t' ? { kind: 'daily', date: f.date, part: 'teachers' } : f.dcls ? { kind: 'daily', date: f.date, class: f.dcls } : { kind: 'daily', date: f.date, part: 'classes' })}</div>`;
+      <select id="fdcls" style="margin-top:8px"><option value="">🎓 គ្រប់ថ្នាក់ (សិស្ស)</option><option value="__t" ${f.dcls === '__t' ? 'selected' : ''}>👩‍🏫 គ្រូ (ថ្នាក់ធម្មតា)</option><option value="__tc" ${f.dcls === '__tc' ? 'selected' : ''}>👩‍🏫 គ្រូ (អក្សរកាត់ + ថ្នាក់)</option>${allClasses().map(c => `<option ${c === f.dcls ? 'selected' : ''}>${c}</option>`).join('')}</select>
+      ${dateNav(f.date, 'fday')}${dlButtons(f.dcls === '__t' ? { kind: 'daily', date: f.date, part: 'teachers' } : f.dcls === '__tc' ? { kind: 'daily', date: f.date, part: 'teachers', style: 'code' } : f.dcls ? { kind: 'daily', date: f.date, class: f.dcls } : { kind: 'daily', date: f.date, part: 'classes' })}</div>`;
+    h += `<div class="card"><b>👩‍🏫 របាយការណ៍គ្រូប្រចាំខែ (ថ្ងៃទី ១ ដល់ ៣១)</b><div class="muted small">តារាងអវត្តមានគ្រូពេញខែ + បញ្ជីហត្ថលេខាគ្រូរាល់ថ្ងៃសិក្សា (គ្រូគ្មានម៉ោងក្នុងថ្ងៃនោះមិនបង្ហាញ · ទំ = ម៉ោងទំនេរ)</div>
+      <select id="ftstyle" style="margin-top:8px"><option value="">ក្រឡាបង្ហាញ៖ ថ្នាក់ធម្មតា</option><option value="code" ${f.tstyle === 'code' ? 'selected' : ''}>ក្រឡាបង្ហាញ៖ អក្សរកាត់ + ថ្នាក់ (K₁12D)</option></select>
+      ${monthPicker(f.ym, 'fym')}${dlButtons({ kind: 'monthly', ym: f.ym, part: 'teachers', style: f.tstyle || 'class' })}</div>`;
     h += `<div class="card"><b>🗓 របាយការណ៍ប្រចាំខែ (គ្រប់ថ្នាក់)</b><div class="muted small">អវត្តមានសិស្សតាមថ្នាក់ពេញខែ · បញ្ជីគ្រូគ្រប់ថ្ងៃសិក្សា · សង្ខេប</div>${monthPicker(f.ym, 'fym')}${dlButtons({ kind: 'monthly', ym: f.ym })}</div>`;
   }
   if (m.classes.length) {
@@ -1067,6 +1071,7 @@ document.addEventListener('change', ev => {
   else if (t.id === 'fscls') { S.files.scls = t.value; render(); }
   else if (t.id === 'fccls') { S.files.ccls = t.value; render(); }
   else if (t.id === 'fdcls') { S.files.dcls = t.value; render(); }
+  else if (t.id === 'ftstyle') { S.files.tstyle = t.value; render(); }
   else if (t.id === 'dcls') { S.data.cls = t.value; S.data.edit = null; loadData(); }
   else if (t.id === 'dttteacher') { S.data.ttteacher = +t.value; S.data.tcell = null; S.data.ttt = null; loadData(); }
   else if (t.id === 'dttcls') { S.data.ttcls = t.value; S.data.cell = null; S.data.tt = null; loadData(); }

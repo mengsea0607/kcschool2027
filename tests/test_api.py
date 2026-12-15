@@ -7,7 +7,8 @@ TOKEN = "123456:TEST"
 
 
 @pytest.fixture
-def app(tmp_path):
+def app(tmp_path, monkeypatch):
+    monkeypatch.setattr(api, "ENFORCE_LESSON_TIME", False)     # the time lock has its own test
     db = reset_db()
     a = api.App(db, TOKEN, admin_ids={111})
     t = {x["name"]: x for x in db.all_teachers()}
@@ -539,6 +540,89 @@ def test_leave_request_flow(app):
     r2 = call(app, 300, "POST", "/api/leave", body=body).body["id"]
     assert call(app, 100, "POST", "/api/leave/cancel", body={"id": r2}).status == 400
     assert call(app, 300, "POST", "/api/leave/cancel", body={"id": r2}).status == 200
+
+
+# ---------------------------------------------------------------- attendance only during the lesson
+def test_attendance_only_during_lesson(app, monkeypatch):
+    monkeypatch.setattr(api, "ENFORCE_LESSON_TIME", True)
+    d = recent_workday()
+    day = dt.datetime.combine(d, dt.time(0, 0), tzinfo=api.TZ)
+    me = call(app, 300, "GET", "/api/me").body
+    wd = d.isoweekday()
+    les = app.db.teacher_lessons(app.teachers["ណុប ដេត"]["id"], wd)
+    assert les, "teacher 300 teaches on this weekday"
+    blk = api.group_lessons(les)[0]
+    ps, cls = blk["periods"], blk["class"]
+    a, z = api.lesson_window(ps)
+    at = lambda t: monkeypatch.setattr(api, "now", lambda: dt.datetime.combine(d, t, tzinfo=api.TZ))
+    mark = lambda uid=300: call(app, uid, "POST", "/api/att/students", body={
+        "class": cls, "periods": ps, "date": d.isoformat(), "marks": {}, "finish": True})
+    get = lambda uid=300: call(app, uid, "GET", "/api/att/students", {
+        "class": cls, "periods": ",".join(map(str, ps)), "date": d.isoformat()})
+    selfatt = lambda: call(app, 300, "POST", "/api/att/self", body={"periods": ps, "status": "P"})
+    # before the lesson / after it: read-only, writes refused (also for the self check-in)
+    for t in (dt.time(a.hour - 1, 30), dt.time(min(z.hour + 1, 23), 0)):
+        at(t)
+        assert get().body["editable"] is False and "ម៉ោងបង្រៀន" in get().body["lock_reason"]
+        assert mark().status == 403 and "ម៉ោងបង្រៀន" in mark().body["error"]
+        assert selfatt().status == 403
+    # 15 minutes of grace after the lesson; a minute later it is closed
+    end = dt.datetime.combine(d, z) + dt.timedelta(minutes=15)
+    at(end.time())
+    assert mark().status == 200 and selfatt().status == 200
+    at((end + dt.timedelta(minutes=1)).time())
+    assert mark().status == 403 and selfatt().status == 403
+    # while the lesson is on: allowed
+    at(a)
+    assert get().body["editable"] is True and mark().status == 200 and selfatt().status == 200
+    at(dt.time(z.hour, z.minute))
+    assert mark().status == 200
+    # a different day than the timetable's: not allowed (yesterday's lesson, tomorrow's lesson)
+    for off in (-1, 1):
+        other = d + dt.timedelta(days=off)
+        r = call(app, 300, "POST", "/api/att/students", body={
+            "class": cls, "periods": ps, "date": other.isoformat(), "marks": {}, "finish": True})
+        assert r.status in (400, 403), off
+    # another day: not allowed either (past days used to be editable for a week)
+    monkeypatch.setattr(api, "now", lambda: dt.datetime.combine(d + dt.timedelta(days=1), a, tzinfo=api.TZ))
+    assert mark().status in (400, 403)
+    # admins are not bound by the clock
+    at(dt.time(23, 0))
+    assert mark(200).status == 200
+    # the Today list tells the app which lessons are open right now
+    at(a)
+    assert any(x["in_time"] for x in call(app, 300, "GET", "/api/me").body["my_day"]) or d != api.today()
+
+
+# ---------------------------------------------------------------- teacher sheets: free hours, codes, month
+def test_teacher_sheet_free_hours_and_month(app):
+    import _forms
+    d = recent_workday(1)
+    data = _forms.teacher_form_data(app.db, d)
+    tids = {t["name"]: t for t in app.db.all_teachers()}
+    has = {r["teacher_id"] for r in app.db.q("SELECT DISTINCT teacher_id FROM schedule WHERE weekday=1 AND teacher_id IS NOT NULL")}
+    names = {r["name"] for r in data["rows"]}
+    office = {t["name"] for t in app.db.all_teachers() if _forms.job(t) != "បង្រៀន"}
+    assert len(office) == 10 and office <= names                                      # office staff: every day
+    assert names == {t["name"] for t in app.db.all_teachers() if t["id"] in has} | office   # teachers w/o lesson: not listed
+    assert [r["no"] for r in data["rows"]] == list(range(1, len(data["rows"]) + 1))
+    row = next(r for r in data["rows"] if r["job"] == "បង្រៀន")
+    assert _forms.FREE in [c[0] for c in row["cells"].values()]                         # free hour -> ទំ
+    office = [r for r in data["rows"] if r["job"] != "បង្រៀន"]
+    assert all(_forms.FREE not in [c[0] for c in r["cells"].values()] for r in office)  # office staff: blank
+    assert _forms.code_label("k1", "12D") == "K₁12D" and _forms.code_label("ag4", "8B") == "Ag₄8B"
+    code = _forms.teacher_form_data(app.db, d, "code")["rows"]
+    assert any("₁" in c[0] or "₂" in c[0] or "₃" in c[0] for r in code for c in r["cells"].values())
+    # daily + monthly downloads (both styles)
+    for st in ("class", "code"):
+        r = call(app, 200, "GET", "/api/report/file", {"kind": "daily", "date": d.isoformat(), "part": "teachers",
+                                                         "style": st, "fmt": "pdf"})
+        assert r.status == 200 and r.body[:4] == b"%PDF"
+    ym = d.strftime("%Y-%m")
+    m = call(app, 200, "GET", "/api/report/file", {"kind": "monthly", "ym": ym, "part": "teachers", "fmt": "xlsx"})
+    wb = openpyxl.load_workbook(io.BytesIO(m.body))
+    assert len(wb.sheetnames) >= 2 and not any(n.startswith("អវត្តមាន") for n in wb.sheetnames)   # no student sheets
+    assert call(app, 100, "GET", "/api/report/file", {"kind": "monthly", "ym": ym, "part": "teachers"}).status == 403
 
 
 # ---------------------------------------------------------------- timetable by teacher (admins)

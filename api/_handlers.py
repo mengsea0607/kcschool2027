@@ -57,8 +57,40 @@ class App:
                 self.tell(chat_id, caption)       # at least the text gets through
 
 
+def now():
+    return dt.datetime.now(TZ)
+
+
 def today():
-    return dt.datetime.now(TZ).date()
+    return now().date()
+
+
+ENFORCE_LESSON_TIME = True        # teachers may record attendance only while the lesson is on
+GRACE_MINUTES = 15                # ... and this long after it ends
+
+
+def lesson_window(periods):
+    """[1, 2] -> (time(7, 0), time(9, 0)): from the start of the first hour to the end of the last."""
+    ps = sorted(periods)
+    a = dt.time(*map(int, PERIOD_TIME[ps[0]].split("-")[0].split(":")))
+    z = dt.time(*map(int, PERIOD_TIME[ps[-1]].split("-")[1].split(":")))
+    return a, z
+
+
+def in_lesson_time(periods, d):
+    """True only today, between the start and the end of these hours."""
+    if not ENFORCE_LESSON_TIME:
+        return True
+    a, z = lesson_window(periods)
+    n = now()
+    end = (dt.datetime.combine(n.date(), z) + dt.timedelta(minutes=GRACE_MINUTES)).time() \
+        if z < dt.time(23, 40) else dt.time(23, 59)
+    return d == n.date() and a <= n.time().replace(second=0, microsecond=0) <= end
+
+
+def time_msg(periods):
+    a, z = lesson_window(periods)
+    return (f"អាចចុះបានតែក្នុងម៉ោងបង្រៀន ({a:%H:%M}-{z:%H:%M}) និងរហូតដល់ {GRACE_MINUTES} នាទីក្រោយម៉ោងប៉ុណ្ណោះ")
 
 
 # ---------------------------------------------------------------- auth
@@ -177,7 +209,8 @@ def block_json(ctx, b, taken):
     return {**{k: b[k] for k in ("class", "subject", "teacher", "periods", "unresolved")},
             "session": session_of(b["periods"][0]), "time": periods_time(b["periods"]),
             "taken": all((b["class"], p) in taken for p in b["periods"]),
-            "can_mark": ctx.can_mark(b, b["class"])}
+            "can_mark": ctx.can_mark(b, b["class"]),
+            "in_time": ctx.is_admin or in_lesson_time(b["periods"], today())}
 
 
 # ---------------------------------------------------------------- handlers
@@ -260,6 +293,8 @@ def h_self_att(ctx, q, b):
     own = {r["period"]: r["class_name"] for r in ctx.db.teacher_lessons(ctx.teacher["id"], d.isoweekday())}
     if any(p not in own for p in periods):
         return err(403, "នេះមិនមែនជាម៉ោងបង្រៀនរបស់អ្នកថ្ងៃនេះទេ")
+    if periods and not in_lesson_time(periods, d):
+        return err(403, time_msg(periods))
     ctx.db.set_self_att(d.isoformat(), periods, ctx.teacher["id"], own[periods[0]], status)
     return Resp(200, {"ok": True, "status": status})
 
@@ -312,7 +347,8 @@ def h_att_students_get(ctx, q, b):
         "class": cls, "date": iso, "periods": periods, "has_lessons": True,
         "subject": les[0]["subject"], "teacher": les[0]["teacher"], "time": periods_time(periods),
         "taken": all((cls, p) in taken for p in periods), "can_mark": can_mark,
-        "editable": can_mark and (ctx.is_admin or (today() - d).days <= EDIT_WINDOW_DAYS),
+        "editable": can_mark and (ctx.is_admin or in_lesson_time(periods, d)),
+        "lock_reason": None if ctx.is_admin or in_lesson_time(periods, d) else time_msg(periods),
         "students": [{"id": s["id"], "no": i, "name": s["name"], "sex": s["sex"],
                       "status": st.get(s["id"])} for i, s in enumerate(students, 1)]})
 
@@ -330,6 +366,8 @@ def h_att_students_post(ctx, q, b):
         return err(400, "ថ្នាក់នេះគ្មានម៉ោងសិក្សាក្នុងម៉ោងនេះទេ")
     if not all(ctx.can_mark(x, cls) for x in les):
         return err(403, "អ្នកគ្មានម៉ោងបង្រៀនថ្នាក់នេះក្នុងម៉ោងនេះទេ")
+    if not ctx.is_admin and not in_lesson_time(periods, d):
+        return err(403, time_msg(periods))
     marks = b.get("marks", {})
     if not valid_marks(marks):
         return err(400, "ស្ថានភាពមិនត្រឹមត្រូវ")
@@ -550,7 +588,7 @@ def h_report_file(ctx, q, b):
         if cls and not any(c["name"] == cls for c in db.classes()):
             return err(404, "រកមិនឃើញថ្នាក់")
         part = q.get("part") if q.get("part") in ("classes", "teachers") else None
-        rep = reports.daily(db, d, cls, part)
+        rep = reports.daily(db, d, cls, part, "code" if q.get("style") == "code" else "class")
     elif kind == "myscores":
         a = _own_assignment(ctx, q.get("aid"))
         e = db.exam(int(q.get("exam") or 0))
@@ -560,7 +598,10 @@ def h_report_file(ctx, q, b):
     elif kind == "monthly":
         if not ctx.is_admin:
             return err(403, "សម្រាប់អ្នកគ្រប់គ្រង")
-        rep = reports.monthly(db, _ym(q))
+        if q.get("part") == "teachers":
+            rep = reports.monthly_teachers(db, _ym(q), "code" if q.get("style") == "code" else "class")
+        else:
+            rep = reports.monthly(db, _ym(q))
     elif kind == "class":
         cls = q.get("class", "")
         if not ctx.can_class(cls):
