@@ -847,6 +847,108 @@ def test_bot_combine_pdf(app, monkeypatch):
     app.db.pdf_clear(300)
 
 
+def test_bot_split_and_edit_pdf(app, monkeypatch):
+    import _bot, _tg, _pdf
+    from pypdf import PdfReader
+    tg = FakeTG(monkeypatch)
+    big = _pdf.build_pdf("t", [{"title": "ក", "header": ["a"], "rows": [[i] for i in range(300)], "widths": [10]}])
+    n = len(PdfReader(io.BytesIO(big)).pages)
+    assert n >= 8
+    store, sent = {"f1": big}, []
+
+    def send_document(token, chat, name, data, caption=None, reply_markup=None):
+        fid = f"out{len(store)}"
+        store[fid] = data
+        sent.append((name, data, caption, reply_markup))
+        return {"document": {"file_id": fid}}
+    monkeypatch.setattr(_tg, "download", lambda token, fid: store[fid])
+    monkeypatch.setattr(_tg, "send_document", send_document)
+    msg = lambda **k: {"message": {"chat": {"id": 300, "type": "private"}, "from": {"id": 300}, **k}}
+    cb = lambda data, uid=300: {"callback_query": {"id": "1", "data": data, "from": {"id": uid},
+                                                     "message": {"chat": {"id": uid}, "message_id": 1}}}
+    h = lambda u: _bot.handle(app, u, "", api.today())
+    pages = lambda i: len(PdfReader(io.BytesIO(sent[i][1])).pages)
+    # menu + mode; strangers are refused
+    h(msg(text="/pdf"))
+    assert [b["callback_data"] for r in tg.last()["reply_markup"]["inline_keyboard"] for b in r] == \
+        ["pdf:mode:combine", "pdf:mode:split", "pdf:mode:edit", "pdf:mode:compress"]
+    h({"message": {"chat": {"id": 5, "type": "private"}, "from": {"id": 5}, "text": "/split"}})
+    assert "សម្រាប់គ្រូ" in tg.last()["text"] and app.db.pdf_tool(5) is None
+    h(cb("pdf:mode:split"))
+    assert app.db.pdf_tool(300)["mode"] == "split"
+    h(msg(photo=[{"file_id": "p"}]))                                      # a photo is no PDF
+    assert "PDF" in tg.last()["text"] and app.db.pdf_list(300) == []
+    h(msg(document={"file_id": "f1", "file_name": "doc.pdf", "mime_type": "application/pdf", "file_size": len(big)}))
+    assert f"{n} ទំព័រ" in tg.last()["text"] and "doc.pdf" in tg.last()["text"]
+    assert app.db.pdf_list(300) == []                                      # not queued for combine
+    # split: two ranges -> two files; bad range keeps waiting; one page per file; chunks
+    h(cb("pdf:t:extract"))
+    assert app.db.pdf_tool(300)["awaiting"] == "extract" and "1-3" in tg.last()["text"]
+    h(msg(text="1-99"))
+    assert "ក្រៅចន្លោះ" in tg.last()["text"] and app.db.pdf_tool(300)["awaiting"] == "extract"
+    h(msg(text="1-3;5,៧"))
+    assert [pages(0), pages(1)] == [3, 2] and sent[0][0] == "doc_p1-3.pdf" and sent[1][0] == "doc_p5_7.pdf"
+    assert app.db.pdf_tool(300)["awaiting"] is None and app.db.pdf_tool(300)["file_id"] == "f1"
+    sent.clear(); h(cb("pdf:t:each")); assert len(sent) == n
+    sent.clear(); h(cb("pdf:t:chunk")); h(msg(text="3"))
+    assert [pages(i) for i in range(len(sent))] == [3] * (n // 3) + ([n % 3] if n % 3 else [])
+    # edit: results chain (the edited file becomes the working file)
+    sent.clear(); h(cb("pdf:t:delete")); h(msg(text="1-2"))
+    assert pages(0) == n - 2 and sent[0][3] is not None and app.db.pdf_tool(300)["pages"] == n - 2
+    h(cb("pdf:t:reverse")); assert pages(1) == n - 2
+    h(cb("pdf:t:order")); h(msg(text="3,1"))
+    assert pages(2) == 2 and app.db.pdf_tool(300)["pages"] == 2
+    h(cb("pdf:t:rotate")); h(cb("pdf:rot:90"))
+    assert PdfReader(io.BytesIO(sent[3][1])).pages[0].rotation == 90
+    h(cb("pdf:t:rotate")); h(msg(text="180 2"))
+    r = PdfReader(io.BytesIO(sent[4][1])); assert r.pages[1].rotation == 270 and r.pages[0].rotation == 90      # turns add up: 90 + 180
+    h(cb("pdf:t:rotate")); h(msg(text="45"))
+    assert "90, 180" in tg.last()["text"]
+    h(cb("pdf:t:number")); assert pages(5) == 2
+    h(cb("pdf:t:wm")); h(msg(text="សម្ងាត់")); assert pages(6) == 2 and "ទឹកសញ្ញា" in sent[6][2]
+    h(cb("pdf:t:compress")); assert sent[7][1][:4] == b"%PDF"
+    h(cb("pdf:t:done"))
+    assert app.db.pdf_tool(300) is None
+    # compress: its own mode, three levels, the original stays for another try
+    from PIL import Image
+    import random
+    random.seed(1)
+    im = Image.effect_noise((1800, 1800), 60).convert("RGB")
+    jb = io.BytesIO(); im.save(jb, "PNG")
+    from pypdf import PdfWriter
+    pw = PdfWriter(); buf = io.BytesIO(); im.save(buf, "PDF", resolution=100)
+    store["img"] = buf.getvalue()
+    h(msg(text="/compress"))
+    assert app.db.pdf_tool(300)["mode"] == "compress"
+    h(msg(document={"file_id": "img", "file_name": "scan.pdf", "mime_type": "application/pdf"}))
+    kb = tg.last()["reply_markup"]["inline_keyboard"]
+    assert [b["callback_data"] for r in kb for b in r][:3] == ["pdf:c:light", "pdf:c:mid", "pdf:c:strong"]
+    sent.clear()
+    for lv in ("light", "mid", "strong"):
+        h(cb(f"pdf:c:{lv}"))
+    sizes = [len(x[1]) for x in sent]
+    assert sizes[2] < sizes[1] <= sizes[0] <= len(store["img"]) and "%" in sent[2][2]
+    assert app.db.pdf_tool(300)["file_id"] == "img"                   # not chained: the original stays
+    sent.clear(); h(cb("pdf:c:xstrong")); h(cb("pdf:c:ultra"))
+    assert len(sent[1][1]) < len(sent[0][1]) < sizes[2]               # each level is smaller than the last
+    sent.clear(); h(cb("pdf:c:t1")); assert "🎯" in sent[0][2] and len(sent[0][1]) < len(store["img"])   # quick 1 MB target
+    # a size target: the gentlest level that fits; an impossible one says so
+    sent.clear()
+    h(cb("pdf:t:target")); assert "MB" in tg.last()["text"] and app.db.pdf_tool(300)["awaiting"] == "target"
+    h(msg(text="abc")); assert "ទំហំគោលដៅ" in tg.last()["text"]
+    h(msg(text=f"{(sizes[0] + sizes[1]) / 2 / 1048576:.2f}"))
+    assert len(sent[0][1]) <= (sizes[0] + sizes[1]) / 2 + 20000 and "🎯" in sent[0][2]
+    h(cb("pdf:t:target")); h(msg(text="0.001"))
+    assert "មិនទាន់ដល់" in sent[1][2] and len(sent[1][1]) <= sizes[2]
+    h(cb("pdf:t:target")); h(msg(text="50%")); assert len(sent) == 3
+    h(cb("pdf:t:target")); h(msg(text="999"))
+    assert "តូចជាងគោលដៅ" in tg.last()["text"] and len(sent) == 3
+    h(cb("pdf:t:done"))
+    # back to normal: PDFs are collected for combine again, free text searches students
+    h(msg(document={"file_id": "f1", "file_name": "a.pdf", "mime_type": "application/pdf"}))
+    assert len(app.db.pdf_list(300)) == 1 and "សរុប" in tg.last()["text"]
+
+
 def test_teacher_form_and_monthly(app):
     import _forms, _reports
     d = api.today()

@@ -90,6 +90,9 @@ CREATE TABLE IF NOT EXISTS pdf_queue(
   added TEXT);
 ALTER TABLE pdf_queue ADD COLUMN IF NOT EXISTS size BIGINT DEFAULT 0;
 CREATE TABLE IF NOT EXISTS pdf_state(chat_id BIGINT PRIMARY KEY, message_id BIGINT);
+CREATE TABLE IF NOT EXISTS pdf_tool(
+  chat_id BIGINT PRIMARY KEY, mode TEXT, file_id TEXT, name TEXT, pages INTEGER, size BIGINT,
+  awaiting TEXT, updated TEXT);
 ALTER TABLE teachers ADD COLUMN IF NOT EXISTS sex TEXT;
 ALTER TABLE teachers ADD COLUMN IF NOT EXISTS ord INTEGER;
 CREATE TABLE IF NOT EXISTS teacher_lesson_att(
@@ -953,6 +956,30 @@ class DB:
         with self.conn() as c:
             c.execute("INSERT INTO pdf_state(chat_id,message_id) VALUES(?,?) ON CONFLICT(chat_id) "
                       "DO UPDATE SET message_id=excluded.message_id", (chat_id, message_id))
+
+    def pdf_tool(self, chat_id):
+        """The split/edit session of a chat (None when idle or older than 30 minutes)."""
+        r = self.q1("SELECT * FROM pdf_tool WHERE chat_id=?", (chat_id,))
+        if not r:
+            return None
+        age = dt.datetime.now(dt.timezone.utc) - dt.datetime.fromisoformat(r["updated"])
+        return dict(r) if age < dt.timedelta(minutes=30) else None
+
+    def pdf_tool_set(self, chat_id, **kw):
+        cur = self.q1("SELECT * FROM pdf_tool WHERE chat_id=?", (chat_id,)) or {}
+        row = {"mode": None, "file_id": None, "name": None, "pages": None, "size": None, "awaiting": None,
+               **{k: v for k, v in dict(cur).items() if k != "chat_id"}, **kw, "updated": now_iso()}
+        with self.conn() as c:
+            c.execute("INSERT INTO pdf_tool(chat_id,mode,file_id,name,pages,size,awaiting,updated) "
+                      "VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(chat_id) DO UPDATE SET mode=excluded.mode, "
+                      "file_id=excluded.file_id, name=excluded.name, pages=excluded.pages, size=excluded.size, "
+                      "awaiting=excluded.awaiting, updated=excluded.updated",
+                      (chat_id, row["mode"], row["file_id"], row["name"], row["pages"], row["size"],
+                       row["awaiting"], row["updated"]))
+
+    def pdf_tool_clear(self, chat_id):
+        with self.conn() as c:
+            c.execute("DELETE FROM pdf_tool WHERE chat_id=?", (chat_id,))
 
     def pdf_list(self, chat_id):
         return self.q("SELECT * FROM pdf_queue WHERE chat_id=? ORDER BY id", (chat_id,))

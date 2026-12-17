@@ -12,6 +12,7 @@ import hmac
 import io
 import re
 
+import _pdftools as pt
 import _tg as tg
 from _db import LABEL, MONTHS, PERIOD_TIME, WEEKDAYS
 
@@ -102,7 +103,10 @@ PART_BUDGET = 40 * 1024 * 1024       # one result PDF stays below Telegram's 50 
 PDF_HELP = ("📎 បញ្ចូល PDF ជាឯកសារតែមួយ (សម្រាប់គ្រូ និងអ្នកគ្រប់គ្រង)\n"
             "1️⃣ ផ្ញើឯកសារ PDF ឬរូបថត ទៅ bot តាមលំដាប់ដែលចង់បាន\n"
             "2️⃣ ចុច «✅ បញ្ចូលគ្នា» ឬផ្ញើ /combine\n"
-            "🗑 /clear ដើម្បីលុបឯកសារដែលបានផ្ញើ")
+            "🗑 /clear ដើម្បីលុបឯកសារដែលបានផ្ញើ\n\n"
+            "✂️ /split បំបែក PDF · ✏️ /edit កែ PDF (បង្វិល លុប តម្រៀបទំព័រ លេខទំព័រ ទឹកសញ្ញា បង្រួមទំហំ)\n"
+            "🗜 /compress បង្រួមទំហំ PDF\n"
+            "🧰 /pdf ម៉ឺនុយឧបករណ៍ PDF")
 
 
 def _pdf_markup(n):
@@ -174,6 +178,9 @@ def do_combine(app, chat, say):
 def receive_file(app, msg, chat, user, say):
     if not _may_combine(app, user):
         return say("មុខងារបញ្ចូល PDF សម្រាប់គ្រូ និងអ្នកគ្រប់គ្រងដែលបានចូលប្រើប៉ុណ្ណោះ។")
+    tool = app.db.pdf_tool(chat)
+    if tool and tool["mode"] in ("split", "edit", "compress"):
+        return receive_tool_pdf(app, msg, chat, say)
     doc, photo = msg.get("document"), msg.get("photo")
     if doc:
         mime, name = doc.get("mime_type") or "", doc.get("file_name") or "file"
@@ -197,6 +204,230 @@ def receive_file(app, msg, chat, user, say):
     app.db.pdf_add(chat, file_id, name, kind, size)
     n = len(queued) + 1
     say(f"📎 បានទទួល៖ {name}\nសរុប {n} ឯកសារ · ផ្ញើបន្ថែម ឬចុចប៊ូតុងខាងក្រោម", _pdf_markup(n))
+
+
+# ---------------------------------------------------------------- split / edit PDF
+PDF_MENU = {"inline_keyboard": [
+    [{"text": "📎 បញ្ចូល (Combine)", "callback_data": "pdf:mode:combine"}],
+    [{"text": "✂️ បំបែក (Split)", "callback_data": "pdf:mode:split"},
+     {"text": "✏️ កែ (Edit)", "callback_data": "pdf:mode:edit"}],
+    [{"text": "🗜 បង្រួមទំហំ (Compress)", "callback_data": "pdf:mode:compress"}]]}
+COMPRESS_MARKUP = {"inline_keyboard": [
+    [{"text": "🗜 ស្រាល (គុណភាពដដែល)", "callback_data": "pdf:c:light"}],
+    [{"text": "🗜 មធ្យម (បង្រួមរូបភាព)", "callback_data": "pdf:c:mid"}],
+    [{"text": "🗜 ខ្លាំង", "callback_data": "pdf:c:strong"},
+     {"text": "🗜 ខ្លាំងណាស់", "callback_data": "pdf:c:xstrong"},
+     {"text": "🗜 តូចបំផុត", "callback_data": "pdf:c:ultra"}],
+    [{"text": "🎯 ≤ 1MB", "callback_data": "pdf:c:t1"}, {"text": "🎯 ≤ 2MB", "callback_data": "pdf:c:t2"},
+     {"text": "🎯 ≤ 5MB", "callback_data": "pdf:c:t5"}],
+    [{"text": "🎯 កំណត់ទំហំគោលដៅ (ឧ. 200MB → 100MB)", "callback_data": "pdf:t:target"}],
+    [{"text": "✅ ចប់", "callback_data": "pdf:t:done"}]]}
+TOOL_MARKUP = {"inline_keyboard": [
+    [{"text": "✂️ ទាញទំព័រ", "callback_data": "pdf:t:extract"},
+     {"text": "📚 ១ ទំព័រ ១ ឯកសារ", "callback_data": "pdf:t:each"}],
+    [{"text": "🧩 ចែកតាមចំនួនទំព័រ", "callback_data": "pdf:t:chunk"}],
+    [{"text": "🔄 បង្វិល", "callback_data": "pdf:t:rotate"}, {"text": "🗑 លុបទំព័រ", "callback_data": "pdf:t:delete"}],
+    [{"text": "🔀 តម្រៀបទំព័រ", "callback_data": "pdf:t:order"}, {"text": "↕️ បញ្ច្រាស់លំដាប់", "callback_data": "pdf:t:reverse"}],
+    [{"text": "🔢 លេខទំព័រ", "callback_data": "pdf:t:number"}, {"text": "💧 ទឹកសញ្ញា", "callback_data": "pdf:t:wm"}],
+    [{"text": "🗜 បង្រួមទំហំ", "callback_data": "pdf:t:compress"}],
+    [{"text": "✅ ចប់", "callback_data": "pdf:t:done"}]]}
+ROTATE_MARKUP = {"inline_keyboard": [[
+    {"text": "↻ 90°", "callback_data": "pdf:rot:90"}, {"text": "🔃 180°", "callback_data": "pdf:rot:180"},
+    {"text": "↺ 270°", "callback_data": "pdf:rot:270"}]]}
+PROMPTS = {
+    "extract": "✂️ ផ្ញើទំព័រដែលចង់ទាញ\n• 1-3,5 → ១ ឯកសារ (ទំព័រ ១ ដល់ ៣ និង ៥)\n• 1-3;4-6 → ២ ឯកសារ (ប្រើ ; បំបែកឯកសារ)\n• 8- → ពីទំព័រ ៨ ដល់ចុង",
+    "chunk": "🧩 ផ្ញើចំនួនទំព័រក្នុងមួយឯកសារ ឧ. 5",
+    "delete": "🗑 ផ្ញើទំព័រដែលចង់លុប ឧ. 2,4-6",
+    "order": "🔀 ផ្ញើលំដាប់ទំព័រថ្មី ឧ. 3,1,2 (ទំព័រដែលមិនសរសេរ នឹងត្រូវដកចេញ)",
+    "rotate": "🔄 ជ្រើសមុំ (គ្រប់ទំព័រ) ឬផ្ញើ «មុំ ទំព័រ» ឧ. 90 1-3,5",
+    "wm": "💧 ផ្ញើអក្សរសម្រាប់ទឹកសញ្ញា ឧ. សម្ងាត់",
+    "target": "🎯 ផ្ញើទំហំគោលដៅ\n• 10 → ត្រឹម 10 MB\n• 50% → កន្លះនៃទំហំដើម\nbot សាកល្បងកម្រិតពីស្រាលទៅខ្លាំង រហូតដល់ដល់ទំហំនោះ",
+}
+
+
+def _mb(n):
+    return f"{n / 1048576:.1f} MB"
+
+
+def _stem(name):
+    return re.sub(r"\.pdf$", "", name or "file", flags=re.I)[:60] or "file"
+
+
+def tool_card_text(st):
+    mode = {"split": "✂️ បំបែក PDF", "compress": "🗜 បង្រួមទំហំ PDF"}.get(st["mode"], "✏️ កែ PDF")
+    hint = ("ជ្រើសកម្រិតបង្រួម ពីធំទៅតូច៖ (ស្រាល = មិនប៉ះរូបភាព · 🎯 = បង្រួមរហូតដល់ទំហំដែលចង់បាន)" if st["mode"] == "compress" else
+            "ជ្រើសរើសសកម្មភាព៖ (ឯកសារដែលកែរួច អាចកែបន្តទៀតបាន)")
+    return f"{mode}\n📄 {st['name']} · {st['pages']} ទំព័រ · {_mb(st['size'] or 0)}\n\n{hint}"
+
+
+def show_tool_card(app, chat):
+    st = app.db.pdf_tool(chat)
+    if st and st["file_id"]:
+        tg.call(app.bot_token, "sendMessage", chat_id=chat, text=tool_card_text(st),
+                reply_markup=COMPRESS_MARKUP if st["mode"] == "compress" else TOOL_MARKUP)
+
+
+def set_pdf_mode(app, chat, mode, say):
+    if mode == "combine":
+        app.db.pdf_tool_clear(chat)
+        return say(PDF_HELP)
+    app.db.pdf_tool_set(chat, mode=mode, file_id=None, name=None, pages=None, size=None, awaiting=None)
+    say({"split": "✂️ បំបែក PDF", "compress": "🗜 បង្រួមទំហំ PDF"}.get(mode, "✏️ កែ PDF") +
+        f"\nផ្ញើឯកសារ PDF មួយមក (មិនលើស {MAX_ONE >> 20}MB)\n/pdf ដើម្បីប្តូរមុខងារ")
+
+
+def receive_tool_pdf(app, msg, chat, say):
+    doc = msg.get("document") or {}
+    name = doc.get("file_name") or "file.pdf"
+    if not doc or not (doc.get("mime_type") == "application/pdf" or name.lower().endswith(".pdf")):
+        return say("📎 ផ្ញើឯកសារ PDF មួយប៉ុណ្ណោះ (/pdf ដើម្បីប្តូរមុខងារ)")
+    if (doc.get("file_size") or 0) > MAX_ONE:
+        return say(f"📎 ឯកសារធំពេក (លើស {MAX_ONE >> 20}MB — ដែនកំណត់របស់ Telegram bot)។")
+    try:
+        data = tg.download(app.bot_token, doc["file_id"])
+        n = pt.page_count(data)
+    except pt.PdfError as e:
+        return say(f"⚠️ {e}")
+    app.db.pdf_tool_set(chat, file_id=doc["file_id"], name=name, pages=n, size=len(data), awaiting=None)
+    show_tool_card(app, chat)
+
+
+def _send_files(app, chat, files, caption_of):
+    for blob, fname in files:
+        tg.send_document(app.bot_token, chat, fname, blob, caption=caption_of(blob, fname))
+
+
+def _send_edit(app, chat, st, blob, suffix, note):
+    """Send the edited PDF (with the tool buttons) and make it the file the next edit works on."""
+    name = f"{_stem(st['name'])}_{suffix}.pdf"
+    res = tg.send_document(app.bot_token, chat, name, blob,
+                           caption=f"✅ {note} · {pt.page_count(blob)} ទំព័រ · {_mb(len(blob))}",
+                           reply_markup=TOOL_MARKUP)
+    fid = ((res or {}).get("document") or {}).get("file_id") if isinstance(res, dict) else None
+    app.db.pdf_tool_set(chat, file_id=fid or st["file_id"], name=name if fid else st["name"],
+                        pages=pt.page_count(blob) if fid else st["pages"], size=len(blob) if fid else st["size"],
+                        awaiting=None)
+
+
+def run_tool(app, chat, action, arg, say):
+    """Do one split/edit action on the chat's current PDF. False -> the input was wrong (try again)."""
+    st = app.db.pdf_tool(chat)
+    if not st or not st["file_id"]:
+        say("📎 ផ្ញើឯកសារ PDF មុនសិន (/split ឬ /edit)")
+        return True
+    try:
+        data = tg.download(app.bot_token, st["file_id"])
+        n = pt.page_count(data)
+        stem = _stem(st["name"])
+        if action in ("extract", "each", "chunk"):
+            if action == "extract":
+                groups = [pt.parse_pages(g, n) for g in (arg or "").split(";") if g.strip()]
+                if not groups:
+                    raise pt.PdfError("សូមបញ្ជាក់ទំព័រ ឧ. 1-3,5")
+            elif action == "each":
+                groups = [[i] for i in range(n)]
+            else:
+                size = int(str(arg).strip().translate(pt.KH2EN)) if str(arg).strip().translate(pt.KH2EN).isdigit() else 0
+                if size < 1:
+                    raise pt.PdfError("សូមផ្ញើលេខ ឧ. 5")
+                groups = pt.chunks(n, size)
+            if len(groups) > 100:
+                raise pt.PdfError(f"ចេញជា {len(groups)} ឯកសារ — ច្រើនពេក (អតិបរមា ១០០)។ សូមប្រើចំនួនទំព័រធំជាងនេះ")
+            say(f"⏳ កំពុងបំបែកជា {len(groups)} ឯកសារ…")
+            files = [(blob, f"{stem}_{label}.pdf") for blob, label in pt.split_groups(data, groups)]
+            _send_files(app, chat, files, lambda b, f: f"✂️ {f[len(stem) + 1:-4]} · {pt.page_count(b)} ទំព័រ · {_mb(len(b))}")
+            app.db.pdf_tool_set(chat, awaiting=None)
+            show_tool_card(app, chat)
+            return True
+        if action == "delete":
+            out = pt.delete_pages(data, pt.parse_pages(arg, n))
+            _send_edit(app, chat, st, out, "trimmed", "បានលុបទំព័រ")
+        elif action == "order":
+            out = pt.pick(data, pt.parse_pages(arg, n))
+            _send_edit(app, chat, st, out, "reordered", "បានតម្រៀបទំព័រ")
+        elif action == "reverse":
+            out = pt.pick(data, list(range(n))[::-1])
+            _send_edit(app, chat, st, out, "reversed", "បានបញ្ច្រាស់លំដាប់ទំព័រ")
+        elif action == "rotate":
+            m = re.fullmatch(r"\s*(-?\d+)\s*(.*)", str(arg).translate(pt.KH2EN))
+            deg = int(m.group(1)) % 360 if m else -1
+            if deg not in (90, 180, 270):
+                raise pt.PdfError("មុំត្រូវតែ 90, 180 ឬ 270 ឧ. 90 1-3,5")
+            idxs = pt.parse_pages(m.group(2), n) if m and m.group(2).strip() else None
+            out = pt.rotate_pages(data, deg, idxs)
+            _send_edit(app, chat, st, out, f"rot{deg}", f"បានបង្វិល {deg}°")
+        elif action == "number":
+            _send_edit(app, chat, st, pt.number_pages(data), "numbered", "បានដាក់លេខទំព័រ")
+        elif action == "wm":
+            _send_edit(app, chat, st, pt.watermark(data, arg), "watermark", "បានដាក់ទឹកសញ្ញា")
+        elif action == "target":
+            want = pt.parse_target(arg, len(data))
+            if want >= len(data):
+                raise pt.PdfError(f"ឯកសារមានទំហំ {_mb(len(data))} រួចហើយ តូចជាងគោលដៅ — សូមផ្ញើទំហំតូចជាងនេះ")
+            say(f"⏳ កំពុងបង្រួមឲ្យដល់ {_mb(want)}…")
+            out, level, reached = pt.compress_to(data, want)
+            names = {"light": "ស្រាល", "mid": "មធ្យម", "strong": "ខ្លាំង", "xstrong": "ខ្លាំងណាស់", "ultra": "តូចបំផុត"}
+            note = (f"{_mb(len(data))} → {_mb(len(out))} (កម្រិត {names.get(level, '—')})" if level else
+                    "ឯកសារនេះបង្រួមលែងកើត")
+            note = ("🎯 ដល់គោលដៅ ៖ " if reached else f"⚠️ មិនទាន់ដល់ {_mb(want)} — បង្រួមបានត្រឹម ៖ ") + note
+            if not reached and level:
+                note += "\n(ឯកសារមានអត្ថបទ/វ៉ិចទ័រច្រើន មិនអាចបង្រួមលើសនេះបាន)"
+            tg.send_document(app.bot_token, chat, f"{_stem(st['name'])}_small.pdf", out,
+                             caption=note, reply_markup=COMPRESS_MARKUP)
+            app.db.pdf_tool_set(chat, awaiting=None)
+        elif action in ("compress", "light", "mid", "strong", "xstrong", "ultra"):
+            say("⏳ កំពុងបង្រួម…")
+            out, saved = pt.compress(data, "mid" if action == "compress" else action)
+            note = (f"{_mb(len(data))} → {_mb(len(out))} (តូចជាងមុន {saved * 100 // len(data)}%)" if saved else
+                    "ឯកសារនេះបង្រួមលែងកើតទៀតហើយ (សាកល្បងកម្រិតខ្លាំងជាងនេះ)")
+            if st["mode"] == "compress":          # the original stays: try another level on it
+                tg.send_document(app.bot_token, chat, f"{_stem(st['name'])}_small.pdf", out,
+                                 caption=f"✅ {note}", reply_markup=COMPRESS_MARKUP)
+            else:
+                _send_edit(app, chat, st, out, "small", note)
+        else:
+            return True
+    except pt.PdfError as e:
+        say(f"⚠️ {e}")
+        return False
+    except Exception as e:  # noqa: BLE001
+        say(f"❌ មានបញ្ហា ({type(e).__name__})។ សូមព្យាយាមម្តងទៀត។")
+        return True
+    return True
+
+
+def tool_callback(app, chat, data, say):
+    """pdf:mode:* / pdf:t:* / pdf:rot:* buttons."""
+    parts = data.split(":")
+    if parts[1] == "mode":
+        return set_pdf_mode(app, chat, parts[2], say)
+    st = app.db.pdf_tool(chat)
+    if not st or not st["file_id"]:
+        return say("📎 ផ្ញើឯកសារ PDF មុនសិន (/split ឬ /edit)")
+    if parts[1] == "rot":
+        return run_tool(app, chat, "rotate", parts[2], say)
+    if parts[1] == "c":                                   # pdf:c:<level> / pdf:c:t<MB> (quick size targets)
+        if re.fullmatch(r"t\d+", parts[2]):
+            return run_tool(app, chat, "target", parts[2][1:], say)
+        return run_tool(app, chat, parts[2], None, say)
+    act = parts[2]
+    if act == "done":
+        app.db.pdf_tool_clear(chat)
+        return say("✅ រួចរាល់។ /pdf ដើម្បីប្រើម្តងទៀត")
+    if act in ("each", "reverse", "number", "compress"):
+        return run_tool(app, chat, act, None, say)
+    app.db.pdf_tool_set(chat, awaiting=act)
+    tg.call(app.bot_token, "sendMessage", chat_id=chat, text=PROMPTS[act],
+            **({"reply_markup": ROTATE_MARKUP} if act == "rotate" else {}))
+
+
+def tool_text(app, chat, text, say):
+    """Text sent while the bot waits for a page list / number / watermark. True if it was used."""
+    st = app.db.pdf_tool(chat)
+    if not st or not st["awaiting"] or not st["file_id"]:
+        return False
+    run_tool(app, chat, st["awaiting"], text, say)
+    return True
 
 
 def leave_callback(app, cb, approve, lid):
@@ -239,10 +470,13 @@ def handle(app, update, site_url, today):
         say = lambda t, markup=None: tg.call(token, "sendMessage", chat_id=chat, text=t,
                                              **({"reply_markup": markup} if markup else {}))
         if chat and _may_combine(app, user or chat):
-            if cb["data"] == "pdf:go":
+            if cb["data"].startswith(("pdf:mode:", "pdf:t:", "pdf:rot:", "pdf:c:")):
+                tool_callback(app, chat, cb["data"], say)
+            elif cb["data"] == "pdf:go":
                 do_combine(app, chat, say)
             elif cb["data"] == "pdf:clear":
                 db.pdf_clear(chat)
+                db.pdf_tool_clear(chat)
                 say("🗑 បានលុបឯកសារទាំងអស់")
         return
     if cb:
@@ -279,9 +513,16 @@ def handle(app, update, site_url, today):
         return do_combine(app, chat, say) if _may_combine(app, user) else say(PDF_HELP)
     if text.startswith("/clear"):
         db.pdf_clear(chat)
+        db.pdf_tool_clear(chat)
         return say("🗑 បានលុបឯកសារទាំងអស់")
+    if text.startswith(("/split", "/edit", "/compress")):
+        if not _may_combine(app, user):
+            return say("មុខងារ PDF សម្រាប់គ្រូ និងអ្នកគ្រប់គ្រងដែលបានចូលប្រើប៉ុណ្ណោះ។")
+        return set_pdf_mode(app, chat, text[1:].split()[0].split("@")[0], say)
     if text.startswith("/pdf"):
-        return say(PDF_HELP)
+        if not _may_combine(app, user):
+            return say(PDF_HELP)
+        return say("🧰 ឧបករណ៍ PDF — ជ្រើសរើសមុខងារ៖", PDF_MENU)
 
     if text.startswith("/start"):
         payload = text[6:].strip()
@@ -306,6 +547,8 @@ def handle(app, update, site_url, today):
     if text.startswith("/help"):
         return say(HELP + ("\n\n" + PDF_HELP if _may_combine(app, user) else ""), open_app)
     if text.startswith("/"):
+        return
+    if _may_combine(app, user) and tool_text(app, chat, text, say):
         return
 
     found = find_students(db, text)
