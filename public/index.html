@@ -731,6 +731,85 @@ function dataTeachers() {
     <span class="nm"><b>${esc(t.name)}</b> ${t.admin ? '🛡' : ''}<div class="muted small">${esc([t.role, t.homeroom ? '⭐' + t.homeroom : '', t.sex].filter(Boolean).join(' · '))}${t.teaches.length ? ' · ' + esc(t.teaches.slice(0, 4).join(', ')) + (t.teaches.length > 4 ? '…' : '') : ''}</div></span>
     <span class="small">${t.linked ? '✅' : ''}</span></div>`).join('') + `</div>`;
 }
+
+/* ---------- automatic timetable ---------- */
+const AUTO = { cls: null, st: null, rules: null, prev: null, prevCls: null, busy: '', open: 'plan' };
+function autoTable(d) {
+  const m = S.me, W = [1, 2, 3, 4, 5, 6];
+  let h = `<table class="tt"><tr><th class="pc"></th>${W.map(w => `<th>${esc(m.weekdays[w])}</th>`).join('')}</tr>`;
+  for (let p = 1; p <= 8; p++) {
+    if (p === 1) h += `<tr class="sep"><td colspan="7">${SESS.am}</td></tr>`;
+    if (p === 5) h += `<tr class="sep"><td colspan="7">${SESS.pm}</td></tr>`;
+    h += `<tr><td class="pc"><b>${hoursOf([p])}</b></td>` + W.map(w => {
+      const c = (d.grid[w] || {})[p];
+      return `<td>${c ? `${esc(c.subject)}<div class="muted" style="font-size:9px">${esc(c.teacher || '⚠️')}</div>` : ''}</td>`;
+    }).join('') + `</tr>`;
+  }
+  return h + `</table>`;
+}
+function dataTTAuto() {
+  const D = S.data, A = AUTO, st = A.st;
+  if (A.busy) return `<div class="card"><div class="spin">${esc(A.busy)}</div></div>`;
+  if (!st) return `<div class="spin">កំពុងផ្ទុក…</div>`;
+  const subs = D.subjects || [];
+  let h = `<div class="card small"><b>🤖 បង្កើតកាលវិភាគ និងចែកគ្រូស្វ័យប្រវត្តិ</b>
+    <div class="muted" style="margin-top:4px">១) ផែនការម៉ោងបង្រៀន (ថ្នាក់ · មុខវិជ្ជា · គ្រូ · ម៉ោង/សប្តាហ៍) · ២) ច្បាប់គ្រូ · ៣) បង្កើត · ៤) មើល រួចប្រើ</div>
+    <div class="row wrap" style="margin-top:8px"><button class="chip" data-act="autoinit">📥 ទាញផែនការពីកាលវិភាគបច្ចុប្បន្ន</button>
+    <button class="chip" data-act="autoalloc">⚡ ចែកគ្រូស្វ័យប្រវត្តិ${st.missing ? ` (${kh(st.missing)} ជួរគ្មានគ្រូ)` : ''}</button>
+    <button class="chip ${A.open === 'rules' ? 'on' : ''}" data-act="autotab" data-t="${A.open === 'rules' ? 'plan' : 'rules'}">👩‍🏫 ច្បាប់គ្រូ</button></div></div>`;
+  if (st.problems.length) h += `<div class="card small">⚠️ ${st.problems.map(p => p.kind === 'teacher' ? `គ្រូ <b>${esc(p.name)}</b> មាន ${kh(p.hours)} ម៉ោង/សប្តាហ៍ (លើស ${kh(st.slots)})` : `ថ្នាក់ ${esc(p.name)} មាន ${kh(p.hours)} ម៉ោង (លើស ${kh(st.slots)})`).join('<br>⚠️ ')}</div>`;
+  if (A.open === 'rules') {
+    if (!A.rules) return h + `<div class="spin">កំពុងផ្ទុក…</div>`;
+    h += `<p class="muted small">ចុចថ្ងៃដែលគ្រូ <b>មិនបង្រៀន</b> (ក្រហម) · និងកំណត់ម៉ោងអតិបរមាក្នុងមួយថ្ងៃ</p>` + A.rules.rules.map(r => `<div class="card small" style="padding:8px 10px">
+      <div class="row"><b class="grow">${esc(r.name)}</b>
+      <select data-auto-max="${r.id}" style="width:auto">${[0, 3, 4, 5, 6].map(n => `<option value="${n}" ${n === (r.max_day || 0) ? 'selected' : ''}>${n ? 'អតិ ' + kh(n) + '/ថ្ងៃ' : 'អតិ —'}</option>`).join('')}</select></div>
+      <div class="row wrap" style="margin-top:6px">${[1, 2, 3, 4, 5, 6].map(w => `<button class="chip ${r.off.includes(w) ? 'on' : ''}" style="${r.off.includes(w) ? 'background:var(--a);color:#fff' : ''}" data-act="autooff" data-id="${r.id}" data-w="${w}">${esc(S.me.weekdays[w])}</button>`).join('')}</div></div>`).join('');
+    return h;
+  }
+  // plan of one class
+  const cls = A.cls || st.classes[0];
+  const ts = st.teachers, used = new Set(st.rows.map(r => r.code));
+  h += `<select id="autocls" style="margin-top:4px">${st.classes.map(c => `<option ${c === cls ? 'selected' : ''}>${c}</option>`).join('')}</select>
+    <div class="muted small" style="margin:4px 0">ម៉ោងសរុបថ្នាក់ ${esc(cls)}៖ <b>${kh(st.class_hours)}</b> / ${kh(st.slots)} ${st.class_hours > st.slots ? '⚠️' : ''}</div>`;
+  h += st.rows.length ? st.rows.map(r => `<div class="srow" style="gap:6px"><span class="nm">${esc(r.subject)} <span class="muted small">(${esc(r.code)})</span></span>
+      <select data-auto-t="${esc(r.code)}" style="width:auto;max-width:130px"><option value="">— គ្រូ —</option>${ts.map(t => `<option value="${t.id}" ${t.id === r.teacher_id ? 'selected' : ''}>${esc(t.name)} (${kh(t.load)})</option>`).join('')}</select>
+      <input type="number" min="0" max="44" value="${r.hours}" data-auto-h="${esc(r.code)}" style="width:54px">
+      <button class="chip" data-act="autodel" data-code="${esc(r.code)}">🗑</button></div>`).join('')
+    : `<p class="muted small">ថ្នាក់នេះគ្មានផែនការទេ — ចុច «ទាញផែនការ» ឬបន្ថែមខាងក្រោម</p>`;
+  h += `<div class="card small" style="margin-top:8px"><b>➕ បន្ថែមមុខវិជ្ជា</b><div class="row wrap" style="margin-top:6px">
+    <select id="aad_sub" style="width:auto">${subs.map(x => `<option value="${esc(x.code)}">${esc(x.name)}</option>`).join('')}</select>
+    <select id="aad_t" style="width:auto;max-width:150px"><option value="">— គ្រូ —</option>${ts.map(t => `<option value="${t.id}">${esc(t.name)}</option>`).join('')}</select>
+    <input type="number" id="aad_h" min="1" max="44" value="2" style="width:54px"><button class="btn" data-act="autoadd">បន្ថែម</button></div></div>`;
+  h += `<div class="card" style="margin-top:12px"><b>🤖 បង្កើតកាលវិភាគ</b>
+    <div class="muted small" style="margin:4px 0">«បង្កើតថ្មី» រៀបគ្រប់ថ្នាក់ពីដើម · «បំពេញ» រក្សាម៉ោងដែលមាន ហើយបន្ថែមតែម៉ោងដែលខ្វះ។ ការបង្កើតប្រើពេលរហូតដល់ ~៣០ វិនាទី ហើយ <b>មិនប៉ះពាល់កាលវិភាគពិត</b> រហូតដល់អ្នកចុច «ប្រើ»។</div>
+    <div class="row"><button class="btn grow" data-act="autogen" data-mode="rebuild">🤖 បង្កើតថ្មី</button><button class="btn ghost grow" data-act="autogen" data-mode="fill">🧩 បំពេញម៉ោងខ្វះ</button></div></div>`;
+  const pr = st.proposal;
+  if (pr) {
+    h += `<div class="card" style="margin-top:12px"><b>👀 លទ្ធផល (${pr.mode === 'fill' ? 'បំពេញ' : 'បង្កើតថ្មី'})</b>
+      <div style="margin:4px 0">${pr.unplaced.length ? '⚠️' : '✅'} បានដាក់ <b>${kh(pr.placed)}</b> / ${kh(pr.total)} ម៉ោង${pr.unplaced.length ? ` · មិនទាន់បាន ${kh(pr.unplaced.reduce((a, u) => a + u.hours, 0))} ម៉ោង` : ''}</div>`;
+    if (pr.unplaced.length) h += `<div class="small muted" style="margin-bottom:6px">មិនទាន់បាន៖ ${pr.unplaced.slice(0, 12).map(u => `${esc(u.class)} ${esc(u.subject)} (${esc(u.teacher || 'គ្មានគ្រូ')}) ×${kh(u.hours)}`).join(' · ')}${pr.unplaced.length > 12 ? ' …' : ''}<br>មូលហេតុញឹកញាប់៖ គ្រូមានម៉ោងលើស ឬថ្ងៃឈប់ច្រើនពេក — កែផែនការ/ច្បាប់ រួចបង្កើតម្តងទៀត</div>`;
+    if (A.prev) h += `<select id="autoprevcls">${A.prev.all_classes.map(c => `<option ${c === A.prevCls ? 'selected' : ''}>${c}</option>`).join('')}</select>${autoTable(A.prev)}`;
+    h += `<div class="row" style="margin-top:8px"><button class="btn grow" data-act="autoapply">✅ ប្រើកាលវិភាគនេះ</button></div>
+      <div class="muted small" style="margin-top:4px">ការប្រើនឹងជំនួសកាលវិភាគបច្ចុប្បន្ននៃថ្នាក់ទាំងនេះ។ អ្នកអាចកែបន្តតាមថ្នាក់/តាមគ្រូបាន។</div></div>`;
+  }
+  return h;
+}
+async function loadAuto(cls) {
+  const A = AUTO;
+  if (cls) A.cls = cls;
+  A.st = await api('GET', '/api/auto/state', { query: { class: A.cls || '' } });
+  if (!A.cls) A.cls = A.st.classes[0], A.st = await api('GET', '/api/auto/state', { query: { class: A.cls } });
+  if (A.st.proposal) { A.prev = await api('GET', '/api/auto/proposal', { query: A.prevCls ? { class: A.prevCls } : {} }); A.prevCls = A.prev.title; }
+  else A.prev = null;
+}
+async function autoCall(act, body, busy) {
+  const A = AUTO; A.busy = busy || ''; render();
+  try {
+    const r = await api('POST', '/api/auto/' + act, { body: { class: A.cls || '', ...body } });
+    if (r.classes) { A.st = r; if (!r.proposal) A.prev = null; else if (act === 'generate') { A.prevCls = null; A.prev = await api('GET', '/api/auto/proposal'); A.prevCls = A.prev.title; } }
+    return r;
+  } finally { A.busy = ''; render(); }
+}
 function dataTTTeacher() {
   const D = S.data, m = S.me, ts = D.teachers || [], subs = D.subjects || [];
   let h = `<select id="dttteacher">${ts.map(t => `<option value="${t.id}" ${t.id === D.ttteacher ? 'selected' : ''}>${esc(t.name)}</option>`).join('')}</select>
@@ -760,9 +839,11 @@ function dataTTTeacher() {
 }
 function dataTT() {
   const D = S.data, m = S.me, cls = D.ttcls || allClasses()[0];
-  const modes = `<div class="row wrap" style="margin-bottom:8px"><button class="chip ${D.ttmode !== 'teacher' ? 'on' : ''}" data-act="dttmode" data-m="cls">🏫 តាមថ្នាក់</button>
-    <button class="chip ${D.ttmode === 'teacher' ? 'on' : ''}" data-act="dttmode" data-m="teacher">👩‍🏫 តាមគ្រូ</button></div>`;
+  const modes = `<div class="row wrap" style="margin-bottom:8px"><button class="chip ${!D.ttmode || D.ttmode === 'cls' ? 'on' : ''}" data-act="dttmode" data-m="cls">🏫 តាមថ្នាក់</button>
+    <button class="chip ${D.ttmode === 'teacher' ? 'on' : ''}" data-act="dttmode" data-m="teacher">👩‍🏫 តាមគ្រូ</button>
+    <button class="chip ${D.ttmode === 'auto' ? 'on' : ''}" data-act="dttmode" data-m="auto">🤖 ស្វ័យប្រវត្តិ</button></div>`;
   if (D.ttmode === 'teacher') return modes + dataTTTeacher();
+  if (D.ttmode === 'auto') return modes + dataTTAuto();
   let h = modes + `<select id="dttcls">${allClasses().map(c => `<option ${c === cls ? 'selected' : ''}>${c}</option>`).join('')}</select>
     <p class="muted small">ចុចលើក្រឡាដើម្បីកែ មុខវិជ្ជា និងគ្រូ</p>`;
   if (D.cell) {
@@ -826,7 +907,8 @@ async function loadData() {
       if (!D.teachers || D.tab === 'teachers') { const r = await api('GET', '/api/data/teachers'); D.teachers = r.teachers; D.roles = r.roles; }
       if (D.tab === 'tt') {
         if (!D.subjects) D.subjects = (await api('GET', '/api/data/subjects')).subjects;
-        if (D.ttmode === 'teacher') {
+        if (D.ttmode === 'auto') { await loadAuto(); }
+        else if (D.ttmode === 'teacher') {
           D.ttteacher = D.ttteacher || (D.teachers[0] || {}).id;
           D.ttt = D.ttteacher ? await api('GET', '/api/schedule', { query: { teacher: D.ttteacher } }) : null;
         } else { D.ttcls = D.ttcls || allClasses()[0]; D.tt = await api('GET', '/api/schedule', { query: { class: D.ttcls } }); }
@@ -839,7 +921,7 @@ const fileB64 = f => new Promise((ok, bad) => { const r = new FileReader(); r.on
 const val = id => ($('#' + id) ? $('#' + id).value.trim() : '');
 
 const DATA_ACTS = new Set(['dtab', 'dcancel', 'dsnew', 'dsedit', 'dssave', 'dsdel', 'dtnew', 'dtedit', 'dtsave', 'dtdel',
-  'dcell', 'dcsave', 'dttmode', 'dtcell', 'dtcsave', 'dtdelles', 'dsubnew', 'dsubedit', 'dsubsave', 'dsubdel', 'dpsave', 'dimport']);
+  'dcell', 'dcsave', 'dttmode', 'autoinit', 'autoalloc', 'autotab', 'autooff', 'autodel', 'autoadd', 'autogen', 'autoapply', 'dtcell', 'dtcsave', 'dtdelles', 'dsubnew', 'dsubedit', 'dsubsave', 'dsubdel', 'dpsave', 'dimport']);
 async function dataAction(act, el) {
   const D = S.data;
   if (act === 'dtab') { Object.assign(D, { tab: el.dataset.t, edit: null, cell: null, importMsg: '' }); render(); return loadData(); }
@@ -869,6 +951,38 @@ async function dataAction(act, el) {
     toast('✅ បានកែកាលវិភាគ'); D.cell = null; return loadData();
   }
   if (act === 'dttmode') { D.ttmode = el.dataset.m; D.cell = D.tcell = null; return loadData(); }
+  if (act === 'autoinit') {
+    if (!(await askConfirm('ទាញផែនការពីកាលវិភាគបច្ចុប្បន្ន? (ផែនការដែលបានកែនឹងត្រូវជំនួស)'))) return;
+    await autoCall('init', {}, 'កំពុងទាញផែនការ…'); return toast('📥 បានទាញផែនការ');
+  }
+  if (act === 'autoalloc') { const r = await autoCall('allocate', {}, 'កំពុងចែកគ្រូ…'); return toast(`⚡ បានចែកគ្រូ ${kh(r.allocated)} ជួរ`); }
+  if (act === 'autotab') {
+    AUTO.open = el.dataset.t;
+    if (AUTO.open === 'rules' && !AUTO.rules) AUTO.rules = await api('GET', '/api/auto/rules');
+    return render();
+  }
+  if (act === 'autooff') {
+    const r = AUTO.rules.rules.find(x => x.id === +el.dataset.id), w = +el.dataset.w;
+    r.off = r.off.includes(w) ? r.off.filter(x => x !== w) : [...r.off, w];
+    AUTO.rules = await api('POST', '/api/auto/rules', { body: { teacher_id: r.id, off: r.off, max_day: r.max_day } }); return render();
+  }
+  if (act === 'autodel') { await autoCall('row', { code: el.dataset.code, hours: 0, teacher_id: null }); return toast('🗑 បានលុប'); }
+  if (act === 'autoadd') {
+    const prefix = val('aad_sub'), hours = +val('aad_h');
+    if (!prefix || !hours) return toast('សូមជ្រើសមុខវិជ្ជា និងម៉ោង');
+    const used = new Set(AUTO.st.rows.map(r => r.code)); let n = 1; while (used.has(prefix + n)) n++;
+    await autoCall('row', { code: prefix + n, teacher_id: val('aad_t') || null, hours }); return toast('✅ បានបន្ថែម');
+  }
+  if (act === 'autogen') {
+    const r = await autoCall('generate', { mode: el.dataset.mode }, 'កំពុងគណនាកាលវិភាគ… (រហូតដល់ ~៣០ វិនាទី)');
+    return toast(r.proposal.unplaced.length ? '⚠️ មានម៉ោងមួយចំនួនមិនទាន់ដាក់បាន' : '✅ បានបង្កើតកាលវិភាគ');
+  }
+  if (act === 'autoapply') {
+    if (!(await askConfirm('ប្រើកាលវិភាគនេះជំនួសកាលវិភាគបច្ចុប្បន្ន?'))) return;
+    const r = await api('POST', '/api/auto/apply', { body: {} });
+    AUTO.prev = null; AUTO.st = null; D.tt = null; await loadAuto();
+    return toast(`✅ បានប្រើកាលវិភាគ (${kh(r.cells)} ម៉ោង)`);
+  }
   if (act === 'dtcell') { D.tcell = { weekday: +el.dataset.w, period: +el.dataset.p }; render(); return window.scrollTo(0, 0); }
   if (act === 'dtcsave') {
     const c = D.tcell, body = { teacher_id: D.ttteacher, weekday: c.weekday, period: c.period, class: val('ftc_cls'), code: val('ftc_code') };
@@ -1061,8 +1175,20 @@ document.addEventListener('input', ev => {
     scoreStat(); setClosingGuard();
   }
 });
-document.addEventListener('change', ev => {
+document.addEventListener('change', async ev => {
   const t = ev.target;
+  if (t.id === 'autocls') { AUTO.cls = t.value; await loadAuto(); return render(); }
+  if (t.id === 'autoprevcls') { AUTO.prev = await api('GET', '/api/auto/proposal', { query: { class: t.value } }); AUTO.prevCls = t.value; return render(); }
+  if (t.dataset.autoT !== undefined || t.dataset.autoH !== undefined) {
+    const code = t.dataset.autoT ?? t.dataset.autoH, row = AUTO.st.rows.find(r => r.code === code);
+    const tid = t.dataset.autoT !== undefined ? (t.value || null) : row.teacher_id, hours = t.dataset.autoH !== undefined ? Math.max(0, Math.min(44, +t.value || 0)) : row.hours;
+    try { AUTO.st = await api('POST', '/api/auto/row', { body: { class: AUTO.cls, code, teacher_id: tid, hours } }); } catch (e) { toast(e.message); }
+    return render();
+  }
+  if (t.dataset.autoMax !== undefined) {
+    const r = AUTO.rules.rules.find(x => x.id === +t.dataset.autoMax);
+    AUTO.rules = await api('POST', '/api/auto/rules', { body: { teacher_id: r.id, off: r.off, max_day: +t.value } }); return render();
+  }
   if (t.id === 'ttcls' && t.value) {
     if (t.value === '__all') S.tt.mode = 'all'; else if (t.value === '__t') S.tt.mode = 'teachers';
     else { S.tt.mode = 'cls'; S.tt.cls = t.value; }

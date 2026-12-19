@@ -90,6 +90,9 @@ CREATE TABLE IF NOT EXISTS pdf_queue(
   added TEXT);
 ALTER TABLE pdf_queue ADD COLUMN IF NOT EXISTS size BIGINT DEFAULT 0;
 CREATE TABLE IF NOT EXISTS pdf_state(chat_id BIGINT PRIMARY KEY, message_id BIGINT);
+CREATE TABLE IF NOT EXISTS teach_plan(
+  class_name TEXT NOT NULL, code TEXT NOT NULL, teacher_id INTEGER, hours INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(class_name, code));
 CREATE TABLE IF NOT EXISTS pdf_tool(
   chat_id BIGINT PRIMARY KEY, mode TEXT, file_id TEXT, name TEXT, pages INTEGER, size BIGINT,
   awaiting TEXT, updated TEXT);
@@ -862,6 +865,46 @@ class DB:
                     (teacher_id, subject, cls)).fetchone():
                 c.execute("INSERT INTO assignments(teacher_id,code,subject,class_name,hours) VALUES(?,?,?,?,?)",
                           (teacher_id, code, subject, cls, "កាលវិភាគ"))
+
+    # --------------------------------------------------------------- automatic timetable
+    def plan_rows(self, cls=None):
+        sql, args = "SELECT * FROM teach_plan", []
+        if cls:
+            sql, args = sql + " WHERE class_name=?", [cls]
+        return [{"class": r["class_name"], "code": r["code"], "teacher_id": r["teacher_id"], "hours": r["hours"]}
+                for r in self.q(sql + " ORDER BY class_name, code", args)]
+
+    def plan_replace(self, rows):
+        with self.conn() as c:
+            c.execute("DELETE FROM teach_plan")
+            for r in rows:
+                c.execute("INSERT INTO teach_plan(class_name,code,teacher_id,hours) VALUES(?,?,?,?)",
+                          (r["class"], r["code"], r["teacher_id"], r["hours"]))
+
+    def plan_set(self, cls, code, teacher_id, hours):
+        """Create / change one row; hours <= 0 removes it."""
+        with self.conn() as c:
+            if hours <= 0:
+                c.execute("DELETE FROM teach_plan WHERE class_name=? AND code=?", (cls, code))
+                return
+            c.execute("INSERT INTO teach_plan(class_name,code,teacher_id,hours) VALUES(?,?,?,?) "
+                      "ON CONFLICT(class_name,code) DO UPDATE SET teacher_id=excluded.teacher_id, "
+                      "hours=excluded.hours", (cls, code, teacher_id, hours))
+
+    def replace_schedule(self, classes, cells):
+        """Swap the timetable of `classes` for cells [(class, weekday, period, code, teacher_id)];
+        teachers get a teaching assignment for what they now teach (score entry)."""
+        with self.conn() as c:
+            for cls in classes:
+                self.ensure_class(c, cls)
+                c.execute("DELETE FROM schedule WHERE class_name=?", (cls,))
+            for cls, wd, p, code, tid in cells:
+                subject = ie.subject_name(code)
+                c.execute("INSERT INTO schedule VALUES(?,?,?,?,?,?)", (cls, wd, p, code, tid, subject))
+                if tid and not c.execute("SELECT 1 FROM assignments WHERE teacher_id=? AND subject=? AND class_name=?",
+                                         (tid, subject, cls)).fetchone():
+                    c.execute("INSERT INTO assignments(teacher_id,code,subject,class_name,hours) VALUES(?,?,?,?,?)",
+                              (tid, code, subject, cls, "កាលវិភាគស្វ័យប្រវត្តិ"))
 
     def schedule_entries(self):
         return [(r["class_name"], r["weekday"], r["period"], r["code"]) for r in self.q(

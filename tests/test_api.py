@@ -625,6 +625,58 @@ def test_teacher_sheet_free_hours_and_month(app):
     assert call(app, 100, "GET", "/api/report/file", {"kind": "monthly", "ym": ym, "part": "teachers"}).status == 403
 
 
+# ---------------------------------------------------------------- automatic timetable
+def test_auto_timetable(app):
+    db = app.db
+    post = lambda uid, path, **b: call(app, uid, "POST", "/api/auto/" + path, body=b)
+    assert post(300, "init").status == 403 and call(app, 300, "GET", "/api/auto/state").status == 403
+    assert post(200, "generate").status == 400                                       # no plan yet
+    st = post(200, "init", **{"class": "7A"}).body
+    assert st["plan_rows"] > 300 and st["class_hours"] == 43 and st["slots"] == 44
+    assert any(p["kind"] == "teacher" for p in st["problems"])                       # one teacher has > 44 hours today
+    # edit one row: hours, teacher; bad input; remove
+    row = st["rows"][0]
+    r = post(200, "row", **{"class": "7A", "code": row["code"], "teacher_id": row["teacher_id"], "hours": row["hours"] + 1})
+    assert r.status == 200 and r.body["class_hours"] == 44
+    assert post(200, "row", **{"class": "7A", "code": "zz9", "hours": 2}).status == 400   # unknown subject
+    assert post(200, "row", **{"class": "7A", "code": row["code"], "hours": 99}).status == 400
+    post(200, "row", **{"class": "7A", "code": row["code"], "teacher_id": row["teacher_id"], "hours": row["hours"]})
+    # a teacher rule: no lessons on Monday for this teacher
+    tid = app.teachers["ណុប ដេត"]["id"]
+    assert post(200, "rules", teacher_id=tid, off=[1], max_day=4).status == 200
+    assert next(x for x in call(app, 200, "GET", "/api/auto/rules").body["rules"] if x["id"] == tid)["off"] == [1]
+    n_missing = st["missing"]
+    a = post(200, "allocate")
+    assert a.status == 200 and a.body["allocated"] <= n_missing and a.body["missing"] == n_missing - a.body["allocated"]
+    # generate (rebuild): nothing is applied yet; the proposal has no clashes and obeys the rules
+    g = post(200, "generate", seconds=4).body
+    prop = g["proposal"]
+    assert prop["mode"] == "rebuild" and prop["placed"] + sum(u["hours"] for u in prop["unplaced"]) == prop["total"]
+    assert prop["placed"] > 0.97 * prop["total"]
+    stored = db.meta_get("tt_proposal")
+    seen = {}
+    for c, wd, p, code, t in stored["cells"]:
+        assert (c, wd, p) not in seen
+        seen[(c, wd, p)] = 1
+        if t:
+            assert (t, wd, p) not in seen, "teacher in two classes at once"
+            seen[(t, wd, p)] = 1
+        assert not (wd == 6 and p > 4)                                               # no Saturday afternoon
+        assert not (t == tid and wd == 1), "day off respected"
+    before = db.q("SELECT COUNT(*) n FROM schedule")[0]["n"]
+    pr = call(app, 200, "GET", "/api/auto/proposal", {"class": "7A"}).body
+    assert pr["mode"] == "class" and sum(len(v) for v in pr["grid"].values()) >= 40
+    # apply: the real timetable becomes the proposal
+    ap = post(200, "apply")
+    assert ap.status == 200 and ap.body["cells"] == len(stored["cells"])
+    assert db.q("SELECT COUNT(*) n FROM schedule")[0]["n"] == len(stored["cells"]) != 0 and db.meta_get("tt_proposal") is None
+    assert post(200, "apply").status == 404
+    assert db.q1("SELECT COUNT(*) n FROM schedule WHERE teacher_id=? AND weekday=1", (tid,))["n"] == 0
+    # fill mode keeps what exists and only adds missing hours
+    g2 = post(200, "generate", mode="fill", seconds=3).body["proposal"]
+    assert g2["mode"] == "fill" and g2["placed"] <= 5 and g2["total"] <= 20
+
+
 # ---------------------------------------------------------------- timetable by teacher (admins)
 def test_timetable_edit_by_teacher(app):
     db = app.db
