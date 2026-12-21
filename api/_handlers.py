@@ -12,6 +12,7 @@ import time
 from urllib.parse import parse_qsl
 
 import _excel as ie
+import _autott
 import _docx
 import _leave_form
 import _reports as reports
@@ -817,6 +818,167 @@ def h_leave_decide(ctx, q, b):
     return leave_decide(ctx, int(b.get("id") or 0), bool(b.get("approve")), note)
 
 
+# ---------------------------------------------------------------- automatic timetable (admins)
+def _rules(db):
+    return {int(k): v for k, v in (db.meta_get("tt_rules", {}) or {}).items()}
+
+
+def _auto_state(ctx, cls):
+    db = ctx.db
+    rows = db.plan_rows(cls) if cls else []
+    teachers = {t["id"]: t["name"] for t in db.all_teachers()}
+    allrows = db.plan_rows()
+    load = {}
+    for r in allrows:
+        if r["teacher_id"]:
+            load[r["teacher_id"]] = load.get(r["teacher_id"], 0) + r["hours"]
+    prop = db.meta_get("tt_proposal")
+    return {
+        "classes": [c["name"] for c in db.classes()], "class": cls, "slots": len(_autott.slots()),
+        "plan_rows": len(allrows), "class_hours": sum(r["hours"] for r in rows),
+        "rows": [{**r, "subject": ie.subject_name(r["code"]), "teacher": teachers.get(r["teacher_id"])}
+                 for r in rows],
+        "teachers": [{"id": t["id"], "name": t["name"], "load": load.get(t["id"], 0)} for t in db.all_teachers()],
+        "missing": sum(1 for r in allrows if not r["teacher_id"]),
+        "problems": [{"kind": k, "name": teachers.get(i, i) if k == "teacher" else i, "hours": n}
+                     for k, i, n in _autott.check_plan(allrows)],
+        "proposal": None if not prop else {k: prop[k] for k in ("mode", "created", "placed", "total", "unplaced")}}
+
+
+def h_auto_state(ctx, q, b):
+    if (e := _admin_only(ctx)):
+        return e
+    cls = _class_name(q.get("class")) or None
+    return Resp(200, _auto_state(ctx, cls))
+
+
+def h_auto_init(ctx, q, b):
+    """Plan = the current timetable (replaces the plan)."""
+    if (e := _admin_only(ctx)):
+        return e
+    ctx.db.plan_replace(_autott.plan_from_schedule(ctx.db))
+    return Resp(200, {"ok": True, **_auto_state(ctx, _class_name(b.get("class")) or None)})
+
+
+def h_auto_row(ctx, q, b):
+    """One plan row: {class, code, teacher_id, hours}; hours 0 removes it."""
+    if (e := _admin_only(ctx)):
+        return e
+    cls, code = _class_name(b.get("class")), _clean(b.get("code"), 10).lower()
+    try:
+        hours = int(b.get("hours"))
+        tid = int(b.get("teacher_id") or 0) or None
+    except (TypeError, ValueError):
+        return err(400, "ទិន្នន័យមិនត្រឹមត្រូវ")
+    if not cls or not re.fullmatch(r"[a-z]{1,6}[0-9-]{0,3}", code) or ie.subject_name(code) == code or not 0 <= hours <= 44:
+        return err(400, "ទិន្នន័យមិនត្រឹមត្រូវ")
+    if tid and not ctx.db.teacher(tid):
+        return err(404, "រកមិនឃើញគ្រូ")
+    ctx.db.plan_set(cls, code, tid, hours)
+    return Resp(200, {"ok": True, **_auto_state(ctx, cls)})
+
+
+def h_auto_rules(ctx, q, b):
+    """GET: all teachers' rules.  POST {teacher_id, off:[weekdays], max_day}."""
+    if (e := _admin_only(ctx)):
+        return e
+    rules = _rules(ctx.db)
+    if b:
+        try:
+            tid = int(b.get("teacher_id"))
+            off = sorted({int(x) for x in (b.get("off") or []) if int(x) in WEEKDAYS})
+            mx = int(b.get("max_day") or 0)
+        except (TypeError, ValueError):
+            return err(400, "ទិន្នន័យមិនត្រឹមត្រូវ")
+        if not ctx.db.teacher(tid) or not 0 <= mx <= 8:
+            return err(400, "ទិន្នន័យមិនត្រឹមត្រូវ")
+        if off or mx:
+            rules[tid] = {"off": off, "max_day": mx}
+        else:
+            rules.pop(tid, None)
+        ctx.db.meta_set("tt_rules", {str(k): v for k, v in rules.items()})
+    return Resp(200, {"rules": [{"id": t["id"], "name": t["name"], **{"off": [], "max_day": 0, **rules.get(t["id"], {})}}
+                                for t in ctx.db.all_teachers()], "weekdays": WEEKDAYS})
+
+
+def h_auto_allocate(ctx, q, b):
+    """Give plan rows without a teacher the lightest-loaded eligible teacher."""
+    if (e := _admin_only(ctx)):
+        return e
+    rows = ctx.db.plan_rows()
+    n = _autott.allocate(ctx.db, rows)
+    ctx.db.plan_replace(rows)
+    return Resp(200, {"ok": True, "allocated": n, **_auto_state(ctx, _class_name(b.get("class")) or None)})
+
+
+AUTO_SECONDS = 12.0
+
+
+def h_auto_generate(ctx, q, b):
+    """Build a proposal (not applied): mode 'rebuild' = every class from scratch,
+    'fill' = keep today's lessons and only place what the plan still needs."""
+    if (e := _admin_only(ctx)):
+        return e
+    db = ctx.db
+    mode = "fill" if b.get("mode") == "fill" else "rebuild"
+    rows = db.plan_rows()
+    if not rows:
+        return err(400, "សូមទាញផែនការពីកាលវិភាគបច្ចុប្បន្នជាមុនសិន")
+    _autott.allocate(db, rows)
+    locked, todo = {}, rows
+    if mode == "fill":
+        have = {}
+        for r in db.q("SELECT class_name, weekday, period, code, teacher_id FROM schedule"):
+            locked[(r["class_name"], r["weekday"], r["period"])] = (r["code"], r["teacher_id"])
+            have[(r["class_name"], r["code"])] = have.get((r["class_name"], r["code"]), 0) + 1
+        todo = [{**r, "hours": r["hours"] - have.get((r["class"], r["code"]), 0)} for r in rows]
+    res = _autott.generate(todo, _rules(db), locked, tries=3, seconds=float(b.get("seconds") or AUTO_SECONDS))
+    cells = {**{k: v for k, v in locked.items()}, **res["cells"]}
+    names = {t["id"]: t["name"] for t in db.all_teachers()}
+    unplaced = {}
+    for cls, code, tid in res["unplaced"]:
+        d = unplaced.setdefault((cls, code, tid), 0)
+        unplaced[(cls, code, tid)] = d + 1
+    prop = {"mode": mode, "created": dt.datetime.now(TZ).isoformat(timespec="seconds"),
+            "classes": sorted({c for c, _, _ in cells}),
+            "cells": [[c, wd, p, code, tid] for (c, wd, p), (code, tid) in sorted(cells.items())],
+            "placed": len(res["cells"]) - len(locked), "total": sum(max(0, r["hours"]) for r in todo),
+            "unplaced": [{"class": c, "code": code, "subject": ie.subject_name(code), "teacher_id": tid,
+                          "teacher": names.get(tid), "hours": n} for (c, code, tid), n in sorted(unplaced.items())]}
+    db.meta_set("tt_proposal", prop)
+    return Resp(200, {"ok": True, **_auto_state(ctx, _class_name(b.get("class")) or None)})
+
+
+def h_auto_proposal(ctx, q, b):
+    """?class=7A -> the proposed timetable of that class (same shape as /api/schedule)."""
+    if (e := _admin_only(ctx)):
+        return e
+    prop = ctx.db.meta_get("tt_proposal")
+    if not prop:
+        return err(404, "មិនទាន់មានកាលវិភាគបង្កើតស្វ័យប្រវត្តិទេ")
+    cls = _class_name(q.get("class")) or (prop["classes"] or [""])[0]
+    names = {t["id"]: t["name"] for t in ctx.db.all_teachers()}
+    grid = {}
+    for c, wd, p, code, tid in prop["cells"]:
+        if c == cls:
+            grid.setdefault(wd, {})[p] = {"subject": ie.subject_name(code), "teacher": names.get(tid),
+                                          "unresolved": tid is None, "code": code}
+    return Resp(200, {"title": cls, "mode": "class", "grid": grid, "weekdays": WEEKDAYS,
+                      "all_classes": prop["classes"]})
+
+
+def h_auto_apply(ctx, q, b):
+    """Write the proposal into the real timetable."""
+    if (e := _admin_only(ctx)):
+        return e
+    prop = ctx.db.meta_get("tt_proposal")
+    if not prop:
+        return err(404, "មិនទាន់មានកាលវិភាគបង្កើតស្វ័យប្រវត្តិទេ")
+    ctx.db.replace_schedule(prop["classes"], [tuple(c) for c in prop["cells"]])
+    ctx.db.meta_set("tt_proposal", None)
+    return Resp(200, {"ok": True, "cells": len(prop["cells"]), "unplaced": sum(u["hours"] for u in prop["unplaced"])})
+
+
 # ---------------------------------------------------------------- admin: data management
 def _admin_only(ctx):
     return None if ctx.is_admin else err(403, "សម្រាប់អ្នកគ្រប់គ្រង")
@@ -1078,6 +1240,15 @@ ROUTES = {
     ("POST", "/api/data/teacher/delete"): h_data_teacher_delete,
     ("POST", "/api/data/cell"): h_data_cell,
     ("POST", "/api/data/tcell"): h_data_tcell,
+    ("GET", "/api/auto/state"): h_auto_state,
+    ("POST", "/api/auto/init"): h_auto_init,
+    ("POST", "/api/auto/row"): h_auto_row,
+    ("GET", "/api/auto/rules"): h_auto_rules,
+    ("POST", "/api/auto/rules"): h_auto_rules,
+    ("POST", "/api/auto/allocate"): h_auto_allocate,
+    ("POST", "/api/auto/generate"): h_auto_generate,
+    ("GET", "/api/auto/proposal"): h_auto_proposal,
+    ("POST", "/api/auto/apply"): h_auto_apply,
     ("GET", "/api/data/subjects"): h_data_subjects,
     ("POST", "/api/data/subject"): h_data_subject_save,
     ("POST", "/api/data/subject/delete"): h_data_subject_delete,
