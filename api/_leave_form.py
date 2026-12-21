@@ -25,7 +25,7 @@ def _iso(s):
     return dt.date.fromisoformat(str(s)[:10]) if s else None
 
 
-def content(lv, teacher):
+def content(lv, teacher, sig=None):
     """Every text of the form. lv: leave_requests row, teacher: teachers row (or None)."""
     a, z = _iso(lv["date_from"]), _iso(lv["date_to"])
     days = (z - a).days + 1
@@ -48,6 +48,7 @@ def content(lv, teacher):
         "approve_date": f"{TOWN}, " + (_kdate(decided) if decided else f"ថ្ងៃទី{DOTS(9)} ខែ{DOTS(12)} ឆ្នាំ២០{DOTS(6)}"),
         "approved": bool(decided),
         "file": f"leave_{lv['id']}",
+        "sig": sig,                                  # PNG bytes of the teacher's signature, or None
     }
 
 
@@ -75,8 +76,19 @@ def to_pdf(c):
     pdf.set_font(TITLE_FONT, "", 13)
     pdf.cell(0, 9, "ពាក្យសុំច្បាប់ឈប់សម្រាក", align="C", **ln)
     pdf.ln(2)
-    body = lambda t, h=8: (pdf.set_font(BODY_FONT, "", 11), pdf.multi_cell(0, h, t, **ln))
-    body(" " * 10 + f"{c['intro']} {c['name']} {c['intro2']}")
+    pdf.set_font(BODY_FONT, "", 11)
+    indent = pdf.get_string_width(" " * 10)            # the same indent as the កម្មវត្ថុ / មូលហេតុ lines
+
+    def body(text, h=8):
+        """A paragraph whose first line is indented; the other lines use the full width."""
+        pdf.set_font(BODY_FONT, "", 11)
+        lines = pdf.multi_cell(W - indent, h, text, dry_run=True, output="LINES")
+        pdf.set_x(20 + indent)
+        pdf.cell(W - indent, h, lines[0], **ln)
+        rest = text[len(lines[0]):].strip()
+        if rest:
+            pdf.multi_cell(0, h, rest, **ln)
+    body(f"{c['intro']} {c['name']} {c['intro2']}")
     pdf.ln(1)
     pdf.set_font(TITLE_FONT, "", 11)
     pdf.cell(0, 8, "សូមគោរពចូលមក", align="C", **ln)
@@ -91,15 +103,24 @@ def to_pdf(c):
     pdf.set_font(BODY_FONT, "", 11)
     pdf.multi_cell(0, 8, c["reason"], **ln)
     pdf.ln(1)
-    body(" " * 10 + c["p1"])
-    body(" " * 10 + c["p2"])
+    body(c["p1"])
+    body(c["p2"])
     pdf.ln(6)
     right = lambda t, bold=False: (pdf.set_x(20 + W * 0.42), pdf.set_font(TITLE_FONT if bold else BODY_FONT, "", 11),
                                    pdf.cell(W * 0.58, 8, t, align="C", **ln))
     right(c["sign_date"])
     right(c["town_date"])
     right("ហត្ថលេខា")
-    pdf.ln(18)
+    if c.get("sig"):                                    # the teacher's own signature picture
+        import io as _io
+        from PIL import Image
+        w_px, h_px = Image.open(_io.BytesIO(c["sig"])).size
+        h_mm = min(18.0, 45.0 * h_px / w_px)
+        pdf.image(_io.BytesIO(c["sig"]), x=20 + W * 0.42 + (W * 0.58 - h_mm * w_px / h_px) / 2,
+                  y=pdf.get_y() + 1, h=h_mm)
+        pdf.ln(h_mm + 3)
+    else:
+        pdf.ln(18)
     if pdf.get_y() > pdf.h - 55:
         pdf.add_page()
     pdf.set_font(BODY_FONT, "", 11)
@@ -182,7 +203,12 @@ def to_docx(c):
     para(c["p2"], indent=True, after=18)
     for x in (c["sign_date"], c["town_date"], "ហត្ថលេខា"):
         para(x, align=AL.RIGHT, after=2)
-    para("", after=30)
+    if c.get("sig"):
+        p = para(align=AL.RIGHT, after=6)
+        p.add_run().add_picture(io.BytesIO(c["sig"]), height=Cm(1.8))
+        para("", after=10)
+    else:
+        para("", after=30)
     para("បានឃើញ និងឯកភាព", align=AL.LEFT, after=2)
     para(c["approve_date"], after=2)
     para("នាយកវិទ្យាល័យ", MUOL, 11, after=2)

@@ -713,6 +713,14 @@ function viewLeave() {
     <label class="small">មូលហេតុ<textarea id="lvreason" rows="3" maxlength="500" placeholder="ឧ. ឈឺ · មានធុរៈគ្រួសារ · ចូលរួមវគ្គបណ្តុះបណ្តាល…">${esc(L.reason)}</textarea></label>
     <button class="btn block" data-act="lvsend" style="margin-top:8px">📨 ផ្ញើសំណើ</button>
     <p class="muted small" style="margin:6px 0 0">នាយក/នាយករង/នាយិការង/លេខា នឹងទទួលពាក្យសុំ PDF ក្នុង Telegram ដើម្បីអនុម័ត · អ្នកអាចទាញយកពាក្យសុំជា PDF ឬ Word ខាងក្រោម</p></div>`;
+  h += `<div class="card"><b>✍️ ហត្ថលេខារបស់ខ្ញុំ</b>
+    <div class="row" style="margin-top:8px;align-items:center">
+      <div style="flex:none;width:150px;height:64px;border:1.5px dashed var(--line);border-radius:14px;display:grid;place-items:center;background:#fff;overflow:hidden">
+        ${L.sig === undefined ? '<span class="muted small">…</span>' : L.sig ? `<img src="${L.sig}" style="max-width:100%;max-height:100%">` : '<span class="muted small">មិនទាន់មាន</span>'}</div>
+      <div class="grow"><button class="chip" data-act="sigpick">📤 ផ្ទុករូបហត្ថលេខា</button>
+        ${L.sig ? '<button class="chip" data-act="sigdel" style="margin-top:6px">🗑 លុប</button>' : ''}</div></div>
+    <input type="file" id="sigfile" accept="image/*" class="hide">
+    <p class="muted small" style="margin:6px 0 0">ចុះហត្ថលេខាលើក្រដាសស ហើយថតរូប — ផ្ទៃសនឹងត្រូវដកចេញ។ ហត្ថលេខានឹងលេចក្នុងពាក្យសុំ PDF/Word ក្រោម «ហត្ថលេខា»។</p></div>`;
   if (!L.list) return h + `<div class="spin">កំពុងផ្ទុក…</div>`;
   h += `<h2>សំណើរបស់ខ្ញុំ</h2>` + (L.list.length ? L.list.map(l => `<div class="card small">
     <div class="row"><b class="grow">📅 ${leaveDays(l)}</b><span>${LSTAT[l.status]}</span></div>
@@ -733,7 +741,7 @@ function viewApprove() {
     ${l.status === 'pending' ? `<div class="row" style="margin-top:8px"><button class="btn grow" data-act="lvok" data-id="${l.id}">✅ អនុម័ត</button>
       <button class="btn ghost grow" data-act="lvno" data-id="${l.id}">❌ បដិសេធ</button></div>` : ''}</div>`).join('');
 }
-async function loadLeave() { S.leave.list = null; render(); try { S.leave.list = (await api('GET', '/api/leave')).leaves; } catch (e) { toast(e.message); S.leave.list = []; } render(); }
+async function loadLeave() { S.leave.list = null; S.leave.sig = undefined; render(); api('GET', '/api/leave/signature').then(r => { S.leave.sig = r.image; if (S.more === 'leave') render(); }).catch(() => {}); try { S.leave.list = (await api('GET', '/api/leave')).leaves; } catch (e) { toast(e.message); S.leave.list = []; } render(); }
 async function loadApprove() { S.approve = null; render(); try { S.approve = (await api('GET', '/api/leave', { query: { all: '1' } })).leaves; } catch (e) { toast(e.message); S.approve = []; } render(); }
 
 /* ---------- data management (admins) ---------- */
@@ -1122,6 +1130,8 @@ document.addEventListener('click', async ev => {
         S.leave.reason = ''; toast('📨 បានផ្ញើសំណើសុំច្បាប់'); await loadLeave();
       } finally { el.disabled = false; }
     }
+    else if (act === 'sigpick') { $('#sigfile').click(); }
+    else if (act === 'sigdel') { if (await askConfirm('លុបហត្ថលេខា?')) { await api('POST', '/api/leave/signature', { body: { image: '' } }); S.leave.sig = null; render(); toast('🗑 បានលុប'); } }
     else if (act === 'lvcancel') { if (await askConfirm('លុបសំណើនេះ?')) { await api('POST', '/api/leave/cancel', { body: { id: +el.dataset.id } }); loadLeave(); } }
     else if (act === 'lvok' || act === 'lvno') {
       const approve = act === 'lvok';
@@ -1239,6 +1249,18 @@ document.addEventListener('input', ev => {
 });
 document.addEventListener('change', async ev => {
   const t = ev.target;
+  if (t.id === 'sigfile' && t.files[0]) {                 // shrink the picture on the phone before sending it
+    try {
+      const url = URL.createObjectURL(t.files[0]), img = new Image();
+      await new Promise((ok, no) => { img.onload = ok; img.onerror = no; img.src = url; });
+      const k = Math.min(1, 900 / Math.max(img.width, img.height)), c = document.createElement('canvas');
+      c.width = Math.round(img.width * k); c.height = Math.round(img.height * k);
+      c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+      const r = await api('POST', '/api/leave/signature', { body: { image: c.toDataURL('image/jpeg', 0.85) } });
+      S.leave.sig = (await api('GET', '/api/leave/signature')).image; render(); toast('✅ បានរក្សាទុកហត្ថលេខា');
+    } catch (e) { toast(e.message || 'រូបភាពមិនត្រឹមត្រូវ'); }
+    t.value = ''; return;
+  }
   if (t.id === 'autocls') { AUTO.cls = t.value; await loadAuto(); return render(); }
   if (t.id === 'autoprevcls') { AUTO.prev = await api('GET', '/api/auto/proposal', { query: { class: t.value } }); AUTO.prevCls = t.value; return render(); }
   if (t.dataset.autoT !== undefined || t.dataset.autoH !== undefined) {

@@ -713,7 +713,53 @@ DOCX = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 def leave_form(db, lv):
     """(content dict, teacher) of the printed form for one leave request row."""
     t = db.teacher(lv["teacher_id"])
-    return _leave_form.content(dict(lv), dict(t) if t else None)
+    return _leave_form.content(dict(lv), dict(t) if t else None, _signature(db, lv["teacher_id"]))
+
+
+def _signature(db, tid):
+    import base64
+    b64 = db.meta_get(f"sig:{tid}")
+    return base64.b64decode(b64) if b64 else None
+
+
+def h_sig_get(ctx, q, b):
+    if not ctx.teacher:
+        return err(403, "សម្រាប់គ្រូ")
+    sig = _signature(ctx.db, ctx.teacher["id"])
+    import base64
+    return Resp(200, {"has": bool(sig), "image": ("data:image/png;base64," + base64.b64encode(sig).decode()) if sig else None})
+
+
+def h_sig_set(ctx, q, b):
+    """{image: 'data:image/...;base64,...'} saves the teacher's signature picture ('' removes it).
+    The picture is checked, shrunk and its white background made transparent."""
+    if not ctx.teacher:
+        return err(403, "សម្រាប់គ្រូ")
+    import base64
+    import io as _io
+    from PIL import Image
+    raw = str(b.get("image") or "")
+    key = f"sig:{ctx.teacher['id']}"
+    if not raw:
+        ctx.db.meta_set(key, None)
+        return Resp(200, {"ok": True, "has": False})
+    if len(raw) > 2_000_000:
+        return err(400, "រូបភាពធំពេក (អតិបរមា ~១.៥MB)")
+    try:
+        img = Image.open(_io.BytesIO(base64.b64decode(raw.split(",", 1)[-1]))).convert("RGBA")
+    except Exception:  # noqa: BLE001
+        return err(400, "ឯកសារមិនមែនជារូបភាពទេ")
+    img.thumbnail((700, 280))
+    px = img.load()
+    for y in range(img.height):                         # white paper -> transparent
+        for x in range(img.width):
+            r, g, bl, a = px[x, y]
+            if min(r, g, bl) > 205:
+                px[x, y] = (255, 255, 255, 0)
+    buf = _io.BytesIO()
+    img.save(buf, "PNG", optimize=True)
+    ctx.db.meta_set(key, base64.b64encode(buf.getvalue()).decode())
+    return Resp(200, {"ok": True, "has": True})
 
 
 def _leave_file(ctx, lid, fmt):
@@ -1231,6 +1277,8 @@ ROUTES = {
     ("GET", "/api/leave"): h_leave_list,
     ("POST", "/api/leave"): h_leave_add,
     ("POST", "/api/leave/cancel"): h_leave_cancel,
+    ("GET", "/api/leave/signature"): h_sig_get,
+    ("POST", "/api/leave/signature"): h_sig_set,
     ("POST", "/api/leave/decide"): h_leave_decide,
     ("GET", "/api/data/students"): h_data_students,
     ("POST", "/api/data/student"): h_data_student_save,
