@@ -13,6 +13,14 @@ KH = str.maketrans("0123456789", "០១២៣៤៥៦៧៨៩")
 DOTS = lambda n: "." * n
 
 
+ZW = "\u200b"          # zero-width space: where a Khmer line may break (words are not separated by spaces)
+
+
+def _w(text):
+    """'a|b|c' -> words joined by zero-width spaces."""
+    return text.replace("|", ZW)
+
+
 def _kh(x):
     return str(x).translate(KH)
 
@@ -36,13 +44,13 @@ def content(lv, teacher, sig=None):
     return {
         "name": (teacher or {}).get("name") or lv.get("teacher") or "",
         "intro": f"{me} ឈ្មោះ",
-        "intro2": f"គ្រូបង្រៀននៅ{SCHOOL_LINE} ។",
+        "intro2": _w("គ្រូ|បង្រៀន|នៅ|") + f"{SCHOOL_LINE} ។",
         "subject": (f"សំណើសុំច្បាប់ឈប់សម្រាកចំនួន {_kh(days)} ថ្ងៃ គឺ{_kdate(a)} "
                     + (f"រហូតដល់ {_kdate(z)}" if z != a else "")).strip(),
         "reason": lv["reason"],
-        "p1": ("អាស្រ័យដូចបានជម្រាបជូនតាមរយៈកម្មវត្ថុ និង មូលហេតុខាងលើ សូមលោកនាយក/លោកស្រីនាយិកាមេត្តា"
-               f"អនុញ្ញាតឱ្យ{me}បានឈប់សម្រាកដោយក្តីអនុគ្រោះផងចុះ។"),
-        "p2": f"សូមទទួលនូវការគោរពដ៏ខ្ពង់ខ្ពស់អំពី{me}។",
+        "p1": _w("អាស្រ័យ|ដូច|បាន|ជម្រាប|ជូន|តាម|រយៈ|កម្មវត្ថុ និង មូលហេតុ|ខាងលើ សូម|លោកនាយក/លោកស្រី|នាយិកា|មេត្តា|"
+                 "អនុញ្ញាត|ឱ្យ|") + me.replace("/", "/" + ZW) + _w("|បាន|ឈប់|សម្រាក|ដោយ|ក្តី|អនុគ្រោះ|ផង|ចុះ។"),
+        "p2": _w("សូម|ទទួល|នូវ|ការ|គោរព|ដ៏|ខ្ពង់ខ្ពស់|អំពី|") + me + "។",
         "sign_date": f"ថ្ងៃ{DOTS(14)} ខែ{DOTS(10)} ឆ្នាំ{DOTS(6)} ព.ស២៥{DOTS(6)}",
         "town_date": f"{TOWN}, {_kdate(created)}",
         "approve_date": f"{TOWN}, " + (_kdate(decided) if decided else f"ថ្ងៃទី{DOTS(9)} ខែ{DOTS(12)} ឆ្នាំ២០{DOTS(6)}"),
