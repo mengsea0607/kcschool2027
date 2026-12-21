@@ -542,6 +542,38 @@ def test_leave_request_flow(app):
     assert call(app, 300, "POST", "/api/leave/cancel", body={"id": r2}).status == 200
 
 
+# ---------------------------------------------------------------- signature on the leave form
+def test_leave_signature(app):
+    import base64, zipfile
+    from PIL import Image, ImageDraw
+    from pypdf import PdfReader
+    img = Image.new("RGB", (900, 400), "white")
+    ImageDraw.Draw(img).line([(60, 300), (300, 80), (500, 320), (800, 100)], fill=(20, 20, 120), width=14)
+    buf = io.BytesIO(); img.save(buf, "JPEG")
+    data = "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()
+    sig = lambda uid, **b: call(app, uid, "POST", "/api/leave/signature", body=b)
+    d = api.today()
+    lid = call(app, 300, "POST", "/api/leave", body={"from": d.isoformat(), "to": d.isoformat(),
+                                                      "reason": "ទៅជួបអ្នកដែលមានជំងឺធ្ងន់ធ្ងរ ហើយត្រូវការពេលវេលាច្រើនសម្រាប់ដំណើរ"}).body["id"]
+    q = {"kind": "leave", "id": lid}
+    plain = call(app, 300, "GET", "/api/report/file", {**q, "fmt": "pdf"}).body
+    assert call(app, 300, "GET", "/api/leave/signature").body["has"] is False
+    assert sig(111, image=data).status == 403                                       # ADMIN_IDS account without a teacher
+    assert sig(300, image="data:image/png;base64,AAAA").status == 400               # not a picture
+    assert sig(300, image="x" * 2_100_000).status == 400                            # too big
+    assert sig(300, image=data).body["has"] is True
+    got = call(app, 300, "GET", "/api/leave/signature").body
+    assert got["has"] and got["image"].startswith("data:image/png;base64,")
+    png = Image.open(io.BytesIO(base64.b64decode(got["image"].split(",")[1])))
+    assert png.mode == "RGBA" and max(png.size) <= 700 and png.getpixel((2, 2))[3] == 0     # white paper -> transparent
+    pdf = call(app, 300, "GET", "/api/report/file", {**q, "fmt": "pdf"}).body
+    assert len(PdfReader(io.BytesIO(pdf)).pages[0].images) == 1 and not PdfReader(io.BytesIO(plain)).pages[0].images
+    docx = call(app, 300, "GET", "/api/report/file", {**q, "fmt": "docx"}).body
+    assert any(n.startswith("word/media/") for n in zipfile.ZipFile(io.BytesIO(docx)).namelist())
+    assert sig(300, image="").body["has"] is False
+    assert not PdfReader(io.BytesIO(call(app, 300, "GET", "/api/report/file", {**q, "fmt": "pdf"}).body)).pages[0].images
+
+
 # ---------------------------------------------------------------- attendance only during the lesson
 def test_attendance_only_during_lesson(app, monkeypatch):
     monkeypatch.setattr(api, "ENFORCE_LESSON_TIME", True)
