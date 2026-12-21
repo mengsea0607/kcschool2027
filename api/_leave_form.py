@@ -129,18 +129,20 @@ def to_pdf(c):
         pdf.ln(h_mm + 3)
     else:
         pdf.ln(18)
+    right(c["name"])                                    # the applicant's name under the signature
     if pdf.get_y() > pdf.h - 55:
         pdf.add_page()
+    bw = W * 0.55                                       # the director's block: every line centred
     pdf.set_font(BODY_FONT, "", 11)
-    pdf.cell(W * 0.5, 8, "បានឃើញ និងឯកភាព", align="C", **ln)
-    pdf.cell(W * 0.5, 8, c["approve_date"], align="L", **ln)
+    pdf.cell(bw, 8, "បានឃើញ និងឯកភាព", align="C", **ln)
+    pdf.cell(bw, 8, c["approve_date"], align="C", **ln)
     pdf.set_font(TITLE_FONT, "", 11)
-    pdf.cell(W * 0.5, 8, "នាយកវិទ្យាល័យ", align="C", **ln)
+    pdf.cell(bw, 8, "នាយកវិទ្យាល័យ", align="C", **ln)
     if c["approved"]:
         pdf.ln(2)
         pdf.set_font(BODY_FONT, "", 11)
         pdf.set_text_color(0, 110, 40)
-        pdf.cell(W * 0.5, 8, "✔ អនុម័តរួចរាល់ក្នុងប្រព័ន្ធ", align="C", **ln)
+        pdf.cell(bw, 8, "✔ អនុម័តរួចរាល់ក្នុងប្រព័ន្ធ", align="C", **ln)
         pdf.set_text_color(0, 0, 0)
     return bytes(pdf.output())
 
@@ -212,16 +214,19 @@ def to_docx(c):
     for x in (c["sign_date"], c["town_date"], "ហត្ថលេខា"):
         para(x, align=AL.RIGHT, after=2)
     if c.get("sig"):
-        p = para(align=AL.RIGHT, after=6)
+        p = para(align=AL.RIGHT, after=2)
         p.add_run().add_picture(io.BytesIO(c["sig"]), height=Cm(1.8))
-        para("", after=10)
     else:
         para("", after=30)
-    para("បានឃើញ និងឯកភាព", align=AL.LEFT, after=2)
-    para(c["approve_date"], after=2)
-    para("នាយកវិទ្យាល័យ", MUOL, 11, after=2)
+    para(c["name"], align=AL.RIGHT, after=18)             # the applicant's name under the signature
+    blk = doc.add_table(rows=1, cols=2)                    # the director's block, every line centred
+    cell = blk.rows[0].cells[0]
+    cell.paragraphs[0]._p.getparent().remove(cell.paragraphs[0]._p)
+    para("បានឃើញ និងឯកភាព", align=AL.CENTER, after=2, parent=cell)
+    para(c["approve_date"], align=AL.CENTER, after=2, parent=cell)
+    para("នាយកវិទ្យាល័យ", MUOL, 11, AL.CENTER, after=2, parent=cell)
     if c["approved"]:
-        para("✔ អនុម័តរួចរាល់ក្នុងប្រព័ន្ធ", after=2)
+        para("✔ អនុម័តរួចរាល់ក្នុងប្រព័ន្ធ", align=AL.CENTER, after=2, parent=cell)
     buf = io.BytesIO()
     doc.save(buf)
     return buf.getvalue()
