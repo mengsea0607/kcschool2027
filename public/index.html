@@ -35,6 +35,12 @@ h1{font-size:20px;margin:0;line-height:1.25}
 h2{font-size:18px;margin:22px 0 10px;position:relative;padding-bottom:9px}
 h2:after{content:"";position:absolute;left:0;bottom:0;width:46px;height:3px;border-radius:3px;background:var(--soft)}
 .card h2{margin-top:0}
+.login h2:after,.login h1:after{left:50%;transform:translateX(-50%)}
+input[type=file]{width:100%;font:inherit;font-weight:500;color:var(--muted);padding:10px;border:1.5px dashed var(--line);border-radius:16px;background:var(--bg);margin:6px 0}
+input[type=file]::file-selector-button{font:inherit;font-weight:700;border:0;background:var(--soft);color:var(--accent);border-radius:12px;padding:8px 14px;margin-right:10px;cursor:pointer}
+input[type=checkbox]{accent-color:var(--accent);width:18px;height:18px}
+.tt{border-radius:14px}
+.card>p.muted:only-child,.card>div.muted:only-child{text-align:center;padding:14px 0}
 .top{display:flex;align-items:center;gap:12px;padding:16px 0 10px}
 .top .logo{width:46px;height:46px;border-radius:50%;flex:none;display:grid;place-items:center;font-size:24px;
   background:linear-gradient(145deg,#2b66c4,#163d82);color:#fff;box-shadow:var(--shadow)}
