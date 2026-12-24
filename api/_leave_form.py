@@ -2,6 +2,7 @@
 import datetime as dt
 import io
 
+import _khmercal
 from _db import MONTHS
 from _pdf import BODY_FONT, SCHOOL, TITLE_FONT, _Doc
 
@@ -33,6 +34,15 @@ def _iso(s):
     return dt.date.fromisoformat(str(s)[:10]) if s else None
 
 
+def _lunar_line(d):
+    """The Khmer lunar date (ចន្ទគតិ) of the request, e.g. ថ្ងៃពុធ ១៤កើត ខែមិគសិរ ឆ្នាំមមី អដ្ឋស័ក ព.ស. ២៥៧០;
+    dotted blanks to fill in by hand if it cannot be worked out."""
+    try:
+        return _khmercal.text(d)
+    except Exception:  # noqa: BLE001
+        return f"ថ្ងៃ{DOTS(14)} ខែ{DOTS(10)} ឆ្នាំ{DOTS(6)} ព.ស២៥{DOTS(6)}"
+
+
 def content(lv, teacher, sig=None):
     """Every text of the form. lv: leave_requests row, teacher: teachers row (or None)."""
     a, z = _iso(lv["date_from"]), _iso(lv["date_to"])
@@ -51,7 +61,7 @@ def content(lv, teacher, sig=None):
         "p1": _w("អាស្រ័យ|ដូច|បាន|ជម្រាប|ជូន|តាម|រយៈ|កម្មវត្ថុ និង មូលហេតុ|ខាងលើ សូម|លោកនាយក/លោកស្រី|នាយិកា|មេត្តា|"
                  "អនុញ្ញាត|ឱ្យ|") + me.replace("/", "/" + ZW) + _w("|បាន|ឈប់|សម្រាក|ដោយ|ក្តី|អនុគ្រោះ|ផង|ចុះ។"),
         "p2": _w("សូម|ទទួល|នូវ|ការ|គោរព|ដ៏|ខ្ពង់ខ្ពស់|អំពី|") + me + "។",
-        "sign_date": f"ថ្ងៃ{DOTS(14)} ខែ{DOTS(10)} ឆ្នាំ{DOTS(6)} ព.ស២៥{DOTS(6)}",
+        "sign_date": _lunar_line(created),
         "town_date": f"{TOWN}, {_kdate(created)}",
         "approve_date": f"{TOWN}, " + (_kdate(decided) if decided else f"ថ្ងៃទី{DOTS(9)} ខែ{DOTS(12)} ឆ្នាំ២០{DOTS(6)}"),
         "approved": bool(decided),
