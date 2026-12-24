@@ -41,7 +41,7 @@ def _blank_lunar():
 
 STAMP_MM = 34.0              # printed height of the stamp
 STAMP_LEFT_MM = 8.0          # its centre sits this far left of the block's centre ...
-STAMP_DROP_MM = 2.0          # ... and its top this far below the top of the town/date line, so it covers the date
+STAMP_DROP_MM = 6.0          # ... and its top this far below the top of the town/date line: it touches the date
 
 
 def _ink(png):
@@ -318,7 +318,7 @@ def to_docx(c):
     pic = seal(ap.get("stamp"), ap.get("sig"))
     if pic:
         inline = date_p.add_run().add_picture(io.BytesIO(pic), height=Cm(STAMP_MM / 10))._inline
-        para("", after=48, parent=cell)                 # room under the title, or the cell pushes the stamp up
+        para("", after=60, parent=cell)                 # room under the title, or the cell pushes the stamp up
         # the cell's text starts after its 0.19 cm margin
         _float(inline, Cm(BLOCK_CM / 2 - 0.19 - (STAMP_LEFT_MM + STAMP_MM / 2) / 10), Cm(STAMP_DROP_MM / 10))
     elif ap.get("sig"):
