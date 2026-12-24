@@ -714,11 +714,13 @@ def leave_form(db, lv):
     """(content dict, teacher) of the printed form for one leave request row."""
     t = db.teacher(lv["teacher_id"])
     approver = None
-    if lv["status"] == "approved":                      # who signed, with their signature, plus the school stamp
-        who = (db.teacher_by_tg(lv["decided_by"]) if lv["decided_by"] else None) or \
-            next((x for x in db.all_teachers() if x["role"] == "នាយក"), None)
-        approver = {"name": who["name"] if who else "", "role": who["role"] if who else "នាយក",
-                    "sig": _signature(db, who["id"]) if who else None, "stamp": _stamp(db)}
+    if lv["status"] == "approved":                      # the school stamp, and the signature of who approved
+        who = db.teacher_by_tg(lv["decided_by"]) if lv["decided_by"] else None
+        role = who["role"] if who else None
+        # only the person whose title is printed signs there: a secretary's or an ADMIN_IDS approval
+        # carries the stamp, never somebody's signature under "នាយកវិទ្យាល័យ"
+        signs = role in ("នាយក", "នាយករង", "នាយិការង")
+        approver = {"role": role, "sig": _signature(db, who["id"]) if signs else None, "stamp": _stamp(db)}
     return _leave_form.content(dict(lv), dict(t) if t else None, _signature(db, lv["teacher_id"]), approver)
 
 
@@ -795,7 +797,7 @@ def h_stamp_get(ctx, q, b):
 
 
 def h_stamp_set(ctx, q, b):
-    """The school's stamp (ត្រា) printed on approved leave forms. Admins only; '' removes it."""
+    """The school's stamp (ត្រា) printed on approved leave forms. Admins only (director, deputies, secretaries, ADMIN_IDS); '' removes it."""
     if not ctx.is_admin:
         return err(403, "សម្រាប់អ្នកគ្រប់គ្រង")
     return _save_picture(ctx.db, "stamp", str(b.get("image") or ""), (600, 600))

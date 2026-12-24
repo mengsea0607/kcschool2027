@@ -1864,7 +1864,7 @@
         if (S.stamp === undefined) {
           S.stamp = "loading";
           api("GET", "/api/admin/stamp")
-            .then((r) => { S.stamp = r.image; if (S.more === "admin") render(); })
+            .then((r) => { S.stamp = r.image; if (S.more === "approve") render(); })
             .catch(() => { S.stamp = null; });
         }
         const has = S.stamp && S.stamp !== "loading";
@@ -1875,7 +1875,7 @@
       <div class="grow"><button class="chip" data-act="stamppick">📤 ផ្ទុករូបត្រា</button>
         ${has ? '<button class="chip" data-act="stampdel" style="margin-top:6px">🗑 លុប</button>' : ""}</div></div>
     <input type="file" id="stampfile" accept="image/*" class="hide">
-    <p class="muted small" style="margin:6px 0 0">ថតរូបត្រាលើក្រដាសស (ត្រាក្រហម) — ផ្ទៃសនឹងត្រូវដកចេញ។ ត្រាត្រូវបោះពុម្ពលើពាក្យសុំច្បាប់ដែលបានអនុម័ត ជាមួយហត្ថលេខា និងឈ្មោះអ្នកអនុម័ត (នាយកអាចផ្ទុកហត្ថលេខាក្នុង ផ្សេងៗ → សុំច្បាប់)។</p></div>`;
+    <p class="muted small" style="margin:6px 0 0">ថតរូបត្រាលើក្រដាសស (ត្រាក្រហម) — ផ្ទៃសនឹងត្រូវដកចេញ។ ត្រានឹងគងលើថ្ងៃខែ និងឋានៈ ក្នុងពាក្យសុំច្បាប់ដែលបានអនុម័ត។ នាយក នាយករង នាយិការង លេខា និង admin អាចផ្ទុក ឬលុបត្រា (ហត្ថលេខា៖ ផ្សេងៗ → សុំច្បាប់)។</p></div>`;
       }
       function viewAdmin() {
         const a = S.admin;
@@ -1891,7 +1891,6 @@
       <button class="btn block" data-act="qrclose">រួចរាល់</button></div>`
           );
         }
-        h += stampCard();
         const waiting = a.teachers.filter((t) => !t.linked).length;
         h += `<div class="card"><b>🔑 ភ្ជាប់គណនីគ្រូ</b><div class="muted small" style="margin:4px 0 8px">នៅសល់ ${kh(waiting)} នាក់មិនទាន់ភ្ជាប់ · ចុច QR ដើម្បីបង្ហាញឲ្យគ្រូស្កេន</div>
     <button class="btn block" data-act="dl" data-q='${esc(JSON.stringify({ kind: "qr" }))}'>📄 PDF កាត QR គ្រូទាំងអស់ (សម្រាប់បោះពុម្ព)</button></div>`;
@@ -1981,7 +1980,7 @@
       }
       function viewApprove() {
         const L = S.approve;
-        let h = `<div class="row" style="margin-top:8px">${back}<h2 style="margin:0">✅ អនុម័តច្បាប់គ្រូ</h2></div>`;
+        let h = `<div class="row" style="margin-top:8px">${back}<h2 style="margin:0">✅ អនុម័តច្បាប់គ្រូ</h2></div>` + stampCard();
         if (!L) return h + `<div class="spin">កំពុងផ្ទុក…</div>`;
         if (!L.length) return h + `<p class="muted">មិនទាន់មានសំណើ</p>`;
         return (

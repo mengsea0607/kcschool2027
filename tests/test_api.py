@@ -603,7 +603,16 @@ def test_leave_stamp_and_director_signature(app):
         b = io.BytesIO(); img.save(b, "JPEG")
         return "data:image/jpeg;base64," + base64.b64encode(b.getvalue()).decode()
     stamp = lambda uid, **b: call(app, uid, "POST", "/api/admin/stamp", body=b)
-    assert stamp(300, image=pic("stamp")).status == 403 and call(app, 300, "GET", "/api/admin/stamp").status == 403
+    # the director, deputies, secretaries and ADMIN_IDS manage the stamp; other teachers don't
+    sec = next(t for t in app.db.all_teachers() if t["role"] == "លេខា")
+    app.db.link_teacher(sec["link_code"], 400)
+    for role, uid in (("នាយករង", 500), ("នាយិការង", 600)):
+        app.db.link_teacher(next(t for t in app.db.all_teachers() if t["role"] == role)["link_code"], uid)
+    for uid in (111, 400, 500, 600):
+        assert stamp(uid, image=pic("stamp")).body["has"] is True and call(app, uid, "GET", "/api/admin/stamp").body["has"] is True
+        assert stamp(uid, image="").body["has"] is False
+    for uid in (300,):
+        assert stamp(uid, image=pic("stamp")).status == 403 and call(app, uid, "GET", "/api/admin/stamp").status == 403
     assert stamp(200, image="data:image/png;base64,AAAA").status == 400
     assert call(app, 200, "GET", "/api/admin/stamp").body["has"] is False
     assert stamp(200, image=pic("stamp")).body["has"] is True
@@ -621,16 +630,25 @@ def test_leave_stamp_and_director_signature(app):
     docx = call(app, 300, "GET", "/api/report/file", {**q, "fmt": "docx"}).body
     z = zipfile.ZipFile(io.BytesIO(docx))
     assert any(n.startswith("word/media/") for n in z.namelist())
-    assert "ហ៊ីម គង់" in z.read("word/document.xml").decode()           # the approver's name under the stamp
+    xml = z.read("word/document.xml").decode()
+    assert "ហ៊ីម គង់" not in xml and "<wp:anchor" in xml                 # no name; the stamp floats over the date
     import _leave_form
     seal = _leave_form.seal(base64.b64decode(app.db.meta_get("stamp")), base64.b64decode(app.db.meta_get(f"sig:{app.teachers['ហ៊ីម គង់']['id']}")))
     im = Image.open(io.BytesIO(seal))
+    assert im.height == 420 and im.getchannel("A").crop((0, 0, 420, 420)).getbbox()[:2] == (0, 0)   # margins cut: the stamp fills it
+    # approved by the secretary: stamp yes, but no signature under the director's title
+    import _handlers
+    l2 = call(app, 300, "POST", "/api/leave", body={"from": d.isoformat(), "to": d.isoformat(), "reason": "ឈឺ"}).body["id"]
+    call(app, 400, "POST", "/api/leave/signature", body={"image": pic("sig")})
+    assert call(app, 400, "POST", "/api/leave/decide", body={"id": l2, "approve": True}).status == 200
+    ap = _handlers.leave_form(app.db, app.db.leave(l2))["approver"]
+    assert ap["stamp"] and ap["sig"] is None
     assert im.width > im.height                                          # the signature runs out to the right of the stamp
     assert stamp(200, image="").body["has"] is False and pdf_images() == 1     # without a stamp the signature alone is printed
     # a deputy signs as deputy
     assert _leave_form.content({"id": 1, "date_from": "2026-12-23", "date_to": "2026-12-23", "reason": "x", "status": "approved",
                                 "created_at": "2026-12-23", "decided_at": "2026-12-24T08:00:00+07:00"}, {"name": "a"}, None,
-                               {"name": "ហេង ស៊ីថាត", "role": "នាយករង"})["title"] == "នាយករងវិទ្យាល័យ"
+                               {"role": "នាយករង"})["title"] == "នាយករងវិទ្យាល័យ"
 
 
 # ---------------------------------------------------------------- signature on the leave form
