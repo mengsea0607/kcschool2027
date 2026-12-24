@@ -34,13 +34,17 @@ def _iso(s):
     return dt.date.fromisoformat(str(s)[:10]) if s else None
 
 
+def _blank_lunar():
+    return f"ថ្ងៃ{DOTS(14)} ខែ{DOTS(10)} ឆ្នាំ{DOTS(6)} ព.ស២៥{DOTS(6)}"
+
+
 def _lunar_line(d):
     """The Khmer lunar date (ចន្ទគតិ) of the request, e.g. ថ្ងៃពុធ ១៤កើត ខែមិគសិរ ឆ្នាំមមី អដ្ឋស័ក ព.ស. ២៥៧០;
     dotted blanks to fill in by hand if it cannot be worked out."""
     try:
         return _khmercal.text(d)
     except Exception:  # noqa: BLE001
-        return f"ថ្ងៃ{DOTS(14)} ខែ{DOTS(10)} ឆ្នាំ{DOTS(6)} ព.ស២៥{DOTS(6)}"
+        return _blank_lunar()
 
 
 def content(lv, teacher, sig=None):
@@ -64,6 +68,7 @@ def content(lv, teacher, sig=None):
         "sign_date": _lunar_line(created),
         "town_date": f"{TOWN}, {_kdate(created)}",
         "approve_date": f"{TOWN}, " + (_kdate(decided) if decided else f"ថ្ងៃទី{DOTS(9)} ខែ{DOTS(12)} ឆ្នាំ២០{DOTS(6)}"),
+        "approve_lunar": _lunar_line(decided) if decided else _blank_lunar(),   # blank until approved
         "approved": bool(decided),
         "file": f"leave_{lv['id']}",
         "sig": sig,                                  # PNG bytes of the teacher's signature, or None
@@ -142,9 +147,10 @@ def to_pdf(c):
     right(c["name"])                                    # the applicant's name under the signature
     if pdf.get_y() > pdf.h - 55:
         pdf.add_page()
-    bw = W * 0.55                                       # the director's block: every line centred
+    bw = W * 0.62                                       # the director's block: every line centred
     pdf.set_font(BODY_FONT, "", 11)
     pdf.cell(bw, 8, "បានឃើញ និងឯកភាព", align="C", **ln)
+    pdf.cell(bw, 8, c["approve_lunar"], align="C", **ln)     # lunar date, as on the applicant's side
     pdf.cell(bw, 8, c["approve_date"], align="C", **ln)
     pdf.set_font(TITLE_FONT, "", 11)
     pdf.cell(bw, 8, "នាយកវិទ្យាល័យ", align="C", **ln)
@@ -233,6 +239,7 @@ def to_docx(c):
     cell = blk.rows[0].cells[0]
     cell.paragraphs[0]._p.getparent().remove(cell.paragraphs[0]._p)
     para("បានឃើញ និងឯកភាព", align=AL.CENTER, after=2, parent=cell)
+    para(c["approve_lunar"], align=AL.CENTER, after=2, parent=cell)
     para(c["approve_date"], align=AL.CENTER, after=2, parent=cell)
     para("នាយកវិទ្យាល័យ", MUOL, 11, AL.CENTER, after=2, parent=cell)
     if c["approved"]:

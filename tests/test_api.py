@@ -580,7 +580,11 @@ def test_khmer_lunar_date_and_leave_form(app):
           "created_at": "2026-12-23T09:00:00+07:00", "decided_at": None}
     c = _leave_form.content(lv, {"name": "ឈន ណារី", "sex": "ស"})
     assert c["sign_date"] == "ថ្ងៃពុធ ១៤កើត ខែមិគសិរ ឆ្នាំមមី អដ្ឋស័ក ព.ស. ២៥៧០" and "ថ្ងៃទី២៣ ខែធ្នូ" in c["town_date"]
+    assert c["approve_lunar"].startswith("ថ្ងៃ.") and "ព.ស២៥" in c["approve_lunar"]          # director: blank until approved
+    done = _leave_form.content({**lv, "status": "approved", "decided_at": "2026-12-24T08:00:00+07:00"}, {"name": "ឈន ណារី", "sex": "ស"})
+    assert done["approve_lunar"] == "ថ្ងៃព្រហស្បតិ៍ ១៥កើត ខែមិគសិរ ឆ្នាំមមី អដ្ឋស័ក ព.ស. ២៥៧០" and "ថ្ងៃទី២៤ ខែធ្នូ" in done["approve_date"]
     assert _leave_form.to_pdf(c)[:4] == b"%PDF" and _leave_form.to_docx(c)[:2] == b"PK"
+    assert _leave_form.to_pdf(done)[:4] == b"%PDF" and _leave_form.to_docx(done)[:2] == b"PK"
 
 
 # ---------------------------------------------------------------- signature on the leave form
