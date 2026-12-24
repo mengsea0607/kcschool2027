@@ -1861,9 +1861,6 @@
       }
 
       function stampCard() {
-        // the director, secretaries and ADMIN_IDS accounts manage the stamp (as _may_stamp on the server)
-        const role = (S.me.teacher || {}).role;
-        if (!["នាយក", "លេខា"].includes(role) && !(S.me.super_admin && !S.me.admin_off)) return "";
         if (S.stamp === undefined) {
           S.stamp = "loading";
           api("GET", "/api/admin/stamp")
@@ -1878,7 +1875,7 @@
       <div class="grow"><button class="chip" data-act="stamppick">📤 ផ្ទុករូបត្រា</button>
         ${has ? '<button class="chip" data-act="stampdel" style="margin-top:6px">🗑 លុប</button>' : ""}</div></div>
     <input type="file" id="stampfile" accept="image/*" class="hide">
-    <p class="muted small" style="margin:6px 0 0">ថតរូបត្រាលើក្រដាសស (ត្រាក្រហម) — ផ្ទៃសនឹងត្រូវដកចេញ។ ត្រានឹងគងលើថ្ងៃខែ និងឋានៈ ក្នុងពាក្យសុំច្បាប់ដែលបានអនុម័ត។ នាយក លេខា និង admin អាចផ្ទុក ឬលុបត្រា (ហត្ថលេខា៖ ផ្សេងៗ → សុំច្បាប់)។</p></div>`;
+    <p class="muted small" style="margin:6px 0 0">ថតរូបត្រាលើក្រដាសស (ត្រាក្រហម) — ផ្ទៃសនឹងត្រូវដកចេញ។ ត្រានឹងគងលើថ្ងៃខែ និងឋានៈ ក្នុងពាក្យសុំច្បាប់ដែលបានអនុម័ត។ នាយក នាយករង នាយិការង លេខា និង admin អាចផ្ទុក ឬលុបត្រា (ហត្ថលេខា៖ ផ្សេងៗ → សុំច្បាប់)។</p></div>`;
       }
       function viewAdmin() {
         const a = S.admin;
