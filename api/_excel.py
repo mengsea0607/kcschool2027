@@ -166,7 +166,8 @@ def parse_workbook(path):
         if cur is None or not c or not norm(c):
             continue
         code = norm(c).replace(" ", "")
-        cur["codes"].add(norm_code(code))
+        if not re.fullmatch(r"[a-z]+", norm_code(code)):    # a bare subject code ('M') belongs to nobody
+            cur["codes"].add(norm_code(code))
         for col in CLASS_COLS:
             for cls in expand_classes(row[col]):
                 cur["assignments"].append(

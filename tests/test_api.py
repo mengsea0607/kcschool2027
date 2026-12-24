@@ -989,6 +989,41 @@ def test_data_import_excel(app):
     assert call(app, 300, "POST", "/api/data/import", body={"kind": "schedule", "file": data("schedule.xlsx")}).status == 403
 
 
+# ---------------------------------------------------------------- data downloads (import layouts)
+def test_data_export_round_trip(app):
+    import base64
+    db = app.db
+    get = lambda uid, what, **k: call(app, uid, "GET", "/api/report/file", {"kind": "export", "what": what, "fmt": "xlsx", **k})
+    imp = lambda what, data: call(app, 200, "POST", "/api/data/import", body={
+        "kind": what, "filename": what + ".xlsx", "file": base64.b64encode(data).decode()})
+    for what in ("students", "teachers", "schedule"):
+        assert get(300, what).status == 403 and get(200, what).body[:2] == b"PK"
+    assert get(200, "secrets").status == 400 and get(200, "students", fmt="pdf").status == 400
+    # give two lessons to teachers who don't own the code: one through the app, one as the generator does
+    tid = app.teachers["ណុប ដេត"]["id"]
+    db.set_cell("7A", 1, 1, "h", tid)                                 # bare subject code, teacher has no H code
+    other = db.q1("SELECT * FROM schedule WHERE code='m2' AND class_name='11B' LIMIT 1")
+    db.set_cell("11B", other["weekday"], other["period"], "m2", tid)  # m2 belongs to somebody else; this teacher owns m1
+    snap = lambda: {
+        "schedule": {(r["class_name"], r["weekday"], r["period"]): (r["teacher_id"], r["subject"]) for r in db.q("SELECT * FROM schedule")},
+        "codes": {r["code"]: r["teacher_id"] for r in db.q("SELECT * FROM teacher_codes")},
+        "teachers": {t["name"]: (t["role"], t["homeroom"], t["tg_id"], t["link_code"]) for t in db.all_teachers()},
+        "assign": {(r["teacher_id"], r["subject"], r["class_name"]) for r in db.q("SELECT * FROM assignments")},
+        "students": sorted((r["class_name"], r["no"] or 0, r["name"], r["sex"] or "", r["code"] or "", r["dob"] or "")
+                           for r in db.q("SELECT * FROM students"))}
+    before = snap()
+    files = {w: get(200, w).body for w in ("students", "teachers", "schedule")}
+    assert imp("teachers", files["teachers"]).status == 200
+    assert imp("schedule", files["schedule"]).status == 200
+    db.q("DELETE FROM students RETURNING id")
+    assert imp("students", files["students"]).status == 200
+    after = snap()
+    for k in before:
+        assert after[k] == before[k], k
+    # importing the student list again adds nobody
+    assert "បានបន្ថែមសិស្ស 0 នាក់" in imp("students", files["students"]).body["message"]
+
+
 # ---------------------------------------------------------------- bot: combine PDF
 def test_bot_combine_pdf(app, monkeypatch):
     import _bot, _tg, _pdf

@@ -14,6 +14,7 @@ from urllib.parse import parse_qsl
 import _excel as ie
 import _autott
 import _docx
+import _export
 import _leave_form
 import _reports as reports
 from _db import MONTHS, PERIOD_TIME, PERIODS, SESSIONS, STATUSES, WEEKDAYS, periods_time, session_of
@@ -577,6 +578,13 @@ def h_report_file(ctx, q, b):
         return _leave_file(ctx, q.get("id"), fmt)
     if kind == "timetable":
         return _timetable_file(ctx, q, fmt)
+    if kind == "export":                                  # the data itself, in the import page's layouts
+        if not ctx.is_admin:
+            return err(403, "សម្រាប់អ្នកគ្រប់គ្រង")
+        what = q.get("what")
+        if what not in _export.BUILD or fmt != "xlsx":
+            return err(400, "របាយការណ៍មិនត្រឹមត្រូវ")
+        return Resp(200, _export.BUILD[what](db, today()), ctype=XLSX, filename=f"{what}_{today().isoformat()}.xlsx")
     if fmt == "docx":
         return err(400, "ទម្រង់មិនត្រឹមត្រូវ")
     if kind == "daily":
