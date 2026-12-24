@@ -2407,11 +2407,13 @@
           title,
           help,
         ) => `<div class="card"><b>${title}</b><p class="muted small">${help}</p>
-    <input type="file" accept=".xlsx" id="imp_${kind}"><button class="btn block" data-act="dimport" data-k="${kind}" style="margin-top:8px">📥 នាំចូល</button></div>`;
+    <input type="file" accept=".xlsx" id="imp_${kind}"><button class="btn block" data-act="dimport" data-k="${kind}" style="margin-top:8px">📥 នាំចូល</button>
+    <button class="btn block ghost" data-act="dl" data-q='${esc(JSON.stringify({ kind: "export", what: kind, fmt: "xlsx" }))}' style="margin-top:8px">📤 ទាញយក Excel</button></div>`;
         return (
           (S.data.importMsg
             ? `<div class="card small">${esc(S.data.importMsg)}</div>`
             : "") +
+          `<p class="muted small">📤 ទាញយក៖ ទទួលទិន្នន័យបច្ចុប្បន្នជា Excel (ផ្ញើទៅ Telegram) ដែលអាចកែ រួចនាំចូលវិញបាន។</p>` +
           card(
             "students",
             "👨‍🎓 បញ្ជីសិស្ស",

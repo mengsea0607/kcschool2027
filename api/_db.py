@@ -366,11 +366,20 @@ class DB:
             codes = {r["code"]: r["teacher_id"] for r in c.execute("SELECT * FROM teacher_codes")}
             known = {(r["teacher_id"], r["code"], r["class_name"])
                      for r in c.execute("SELECT * FROM assignments")}
+            teaches = {}                          # (subject, class) -> teachers, for bare codes like 'm'
+            for r in c.execute("SELECT DISTINCT teacher_id, subject, class_name FROM assignments"):
+                teaches.setdefault((r["subject"], r["class_name"]), []).append(r["teacher_id"])
+            bare = {k.lower() for k in ie.SUBJECT_NAMES}
+            now = {(r["class_name"], r["weekday"], r["period"]): r for r in c.execute("SELECT * FROM schedule")}
             c.execute("DELETE FROM schedule")
             added = set()
             for cls, wd, per, code in entries:
                 tid = codes.get(code)
                 subj = ie.subject_name(code)
+                if tid is None and code in bare:      # who holds this lesson now, else the class's only teacher
+                    cur, one = now.get((cls, wd, per)), teaches.get((subj, cls), ())
+                    tid = (cur["teacher_id"] if cur and cur["subject"] == subj else None) or \
+                        (one[0] if len(one) == 1 else None)
                 c.execute("INSERT INTO schedule VALUES(?,?,?,?,?,?) ON CONFLICT(class_name,weekday,period) "
                           "DO UPDATE SET code=excluded.code, teacher_id=excluded.teacher_id, "
                           "subject=excluded.subject",
