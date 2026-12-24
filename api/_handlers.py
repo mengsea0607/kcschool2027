@@ -713,7 +713,13 @@ DOCX = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 def leave_form(db, lv):
     """(content dict, teacher) of the printed form for one leave request row."""
     t = db.teacher(lv["teacher_id"])
-    return _leave_form.content(dict(lv), dict(t) if t else None, _signature(db, lv["teacher_id"]))
+    approver = None
+    if lv["status"] == "approved":                      # who signed, with their signature, plus the school stamp
+        who = (db.teacher_by_tg(lv["decided_by"]) if lv["decided_by"] else None) or \
+            next((x for x in db.all_teachers() if x["role"] == "នាយក"), None)
+        approver = {"name": who["name"] if who else "", "role": who["role"] if who else "នាយក",
+                    "sig": _signature(db, who["id"]) if who else None, "stamp": _stamp(db)}
+    return _leave_form.content(dict(lv), dict(t) if t else None, _signature(db, lv["teacher_id"]), approver)
 
 
 def _signature(db, tid):
@@ -725,31 +731,22 @@ def _signature(db, tid):
 def h_sig_get(ctx, q, b):
     if not ctx.teacher:
         return err(403, "សម្រាប់គ្រូ")
-    sig = _signature(ctx.db, ctx.teacher["id"])
-    import base64
-    return Resp(200, {"has": bool(sig), "image": ("data:image/png;base64," + base64.b64encode(sig).decode()) if sig else None})
+    return Resp(200, _picture_json(_signature(ctx.db, ctx.teacher["id"])))
 
 
-def h_sig_set(ctx, q, b):
-    """{image: 'data:image/...;base64,...'} saves the teacher's signature picture ('' removes it).
-    The picture is checked, shrunk and its white background made transparent."""
-    if not ctx.teacher:
-        return err(403, "សម្រាប់គ្រូ")
+def _clean_image(raw, box):
+    """data-URL -> PNG bytes: checked, shrunk to `box` and its white paper made transparent.
+    Raises ValueError(message) for a bad picture."""
     import base64
     import io as _io
     from PIL import Image
-    raw = str(b.get("image") or "")
-    key = f"sig:{ctx.teacher['id']}"
-    if not raw:
-        ctx.db.meta_set(key, None)
-        return Resp(200, {"ok": True, "has": False})
     if len(raw) > 2_000_000:
-        return err(400, "រូបភាពធំពេក (អតិបរមា ~១.៥MB)")
+        raise ValueError("រូបភាពធំពេក (អតិបរមា ~១.៥MB)")
     try:
         img = Image.open(_io.BytesIO(base64.b64decode(raw.split(",", 1)[-1]))).convert("RGBA")
     except Exception:  # noqa: BLE001
-        return err(400, "ឯកសារមិនមែនជារូបភាពទេ")
-    img.thumbnail((700, 280))
+        raise ValueError("ឯកសារមិនមែនជារូបភាពទេ") from None
+    img.thumbnail(box)
     px = img.load()
     for y in range(img.height):                         # white paper -> transparent
         for x in range(img.width):
@@ -758,8 +755,50 @@ def h_sig_set(ctx, q, b):
                 px[x, y] = (255, 255, 255, 0)
     buf = _io.BytesIO()
     img.save(buf, "PNG", optimize=True)
-    ctx.db.meta_set(key, base64.b64encode(buf.getvalue()).decode())
+    return buf.getvalue()
+
+
+def _save_picture(db, key, raw, box):
+    import base64
+    if not raw:
+        db.meta_set(key, None)
+        return Resp(200, {"ok": True, "has": False})
+    try:
+        db.meta_set(key, base64.b64encode(_clean_image(raw, box)).decode())
+    except ValueError as e:
+        return err(400, str(e))
     return Resp(200, {"ok": True, "has": True})
+
+
+def _picture_json(png):
+    import base64
+    return {"has": bool(png), "image": ("data:image/png;base64," + base64.b64encode(png).decode()) if png else None}
+
+
+def h_sig_set(ctx, q, b):
+    """{image: data URL} saves the teacher's signature picture ('' removes it)."""
+    if not ctx.teacher:
+        return err(403, "សម្រាប់គ្រូ")
+    return _save_picture(ctx.db, f"sig:{ctx.teacher['id']}", str(b.get("image") or ""), (700, 280))
+
+
+def _stamp(db):
+    import base64
+    b64 = db.meta_get("stamp")
+    return base64.b64decode(b64) if b64 else None
+
+
+def h_stamp_get(ctx, q, b):
+    if not ctx.is_admin:
+        return err(403, "សម្រាប់អ្នកគ្រប់គ្រង")
+    return Resp(200, _picture_json(_stamp(ctx.db)))
+
+
+def h_stamp_set(ctx, q, b):
+    """The school's stamp (ត្រា) printed on approved leave forms. Admins only; '' removes it."""
+    if not ctx.is_admin:
+        return err(403, "សម្រាប់អ្នកគ្រប់គ្រង")
+    return _save_picture(ctx.db, "stamp", str(b.get("image") or ""), (600, 600))
 
 
 def _leave_file(ctx, lid, fmt):
@@ -1277,6 +1316,8 @@ ROUTES = {
     ("GET", "/api/leave"): h_leave_list,
     ("POST", "/api/leave"): h_leave_add,
     ("POST", "/api/leave/cancel"): h_leave_cancel,
+    ("GET", "/api/admin/stamp"): h_stamp_get,
+    ("POST", "/api/admin/stamp"): h_stamp_set,
     ("GET", "/api/leave/signature"): h_sig_get,
     ("POST", "/api/leave/signature"): h_sig_set,
     ("POST", "/api/leave/decide"): h_leave_decide,

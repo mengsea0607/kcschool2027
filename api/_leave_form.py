@@ -2,6 +2,7 @@
 import datetime as dt
 import io
 
+import _khmercal
 from _db import MONTHS
 from _pdf import BODY_FONT, SCHOOL, TITLE_FONT, _Doc
 
@@ -13,6 +14,7 @@ KH = str.maketrans("0123456789", "០១២៣៤៥៦៧៨៩")
 DOTS = lambda n: "." * n
 
 
+TITLES = {"នាយករង": "នាយករងវិទ្យាល័យ", "នាយិការង": "នាយិការងវិទ្យាល័យ"}   # everyone else signs as the director
 ZW = "\u200b"          # zero-width space: where a Khmer line may break (words are not separated by spaces)
 
 
@@ -33,7 +35,45 @@ def _iso(s):
     return dt.date.fromisoformat(str(s)[:10]) if s else None
 
 
-def content(lv, teacher, sig=None):
+def _blank_lunar():
+    return f"ថ្ងៃ{DOTS(14)} ខែ{DOTS(10)} ឆ្នាំ{DOTS(6)} ព.ស២៥{DOTS(6)}"
+
+
+def seal(stamp, sig):
+    """The approval picture: the stamp with the signature drawn across it, as on official papers.
+    -> PNG bytes (or whichever of the two exists, or None)."""
+    import io as _io
+    from PIL import Image
+    if not stamp and not sig:
+        return None
+    S = Image.open(_io.BytesIO(stamp)).convert("RGBA") if stamp else None
+    G = Image.open(_io.BytesIO(sig)).convert("RGBA") if sig else None
+    if S and G:
+        H = 420
+        S = S.resize((max(1, round(S.width * H / S.height)), H))
+        gw = min(round(1.9 * H), round(0.8 * H * G.width / G.height))      # about twice the stamp, not too tall
+        G = G.resize((gw, max(1, round(gw * G.height / G.width))))
+        x = round(S.width * 0.3)
+        canvas = Image.new("RGBA", (max(S.width, x + G.width), max(H, G.height)), (255, 255, 255, 0))
+        canvas.alpha_composite(S, (0, (canvas.height - H) // 2))
+        canvas.alpha_composite(G, (x, (canvas.height - G.height) // 2))   # signature on top
+    else:
+        canvas = S or G
+    buf = _io.BytesIO()
+    canvas.save(buf, "PNG")
+    return buf.getvalue()
+
+
+def _lunar_line(d):
+    """The Khmer lunar date (ចន្ទគតិ) of the request, e.g. ថ្ងៃពុធ ១៤កើត ខែមិគសិរ ឆ្នាំមមី អដ្ឋស័ក ព.ស. ២៥៧០;
+    dotted blanks to fill in by hand if it cannot be worked out."""
+    try:
+        return _khmercal.text(d)
+    except Exception:  # noqa: BLE001
+        return _blank_lunar()
+
+
+def content(lv, teacher, sig=None, approver=None):
     """Every text of the form. lv: leave_requests row, teacher: teachers row (or None)."""
     a, z = _iso(lv["date_from"]), _iso(lv["date_to"])
     days = (z - a).days + 1
@@ -51,9 +91,12 @@ def content(lv, teacher, sig=None):
         "p1": _w("អាស្រ័យ|ដូច|បាន|ជម្រាប|ជូន|តាម|រយៈ|កម្មវត្ថុ និង មូលហេតុ|ខាងលើ សូម|លោកនាយក/លោកស្រី|នាយិកា|មេត្តា|"
                  "អនុញ្ញាត|ឱ្យ|") + me.replace("/", "/" + ZW) + _w("|បាន|ឈប់|សម្រាក|ដោយ|ក្តី|អនុគ្រោះ|ផង|ចុះ។"),
         "p2": _w("សូម|ទទួល|នូវ|ការ|គោរព|ដ៏|ខ្ពង់ខ្ពស់|អំពី|") + me + "។",
-        "sign_date": f"ថ្ងៃ{DOTS(14)} ខែ{DOTS(10)} ឆ្នាំ{DOTS(6)} ព.ស២៥{DOTS(6)}",
+        "sign_date": _lunar_line(created),
         "town_date": f"{TOWN}, {_kdate(created)}",
         "approve_date": f"{TOWN}, " + (_kdate(decided) if decided else f"ថ្ងៃទី{DOTS(9)} ខែ{DOTS(12)} ឆ្នាំ២០{DOTS(6)}"),
+        "approver": approver,        # {"name", "role", "sig", "stamp"} once approved, else None
+        "title": TITLES.get((approver or {}).get("role"), "នាយកវិទ្យាល័យ"),
+        "approve_lunar": _lunar_line(decided) if decided else _blank_lunar(),   # blank until approved
         "approved": bool(decided),
         "file": f"leave_{lv['id']}",
         "sig": sig,                                  # PNG bytes of the teacher's signature, or None
@@ -130,15 +173,32 @@ def to_pdf(c):
     else:
         pdf.ln(18)
     right(c["name"])                                    # the applicant's name under the signature
-    if pdf.get_y() > pdf.h - 55:
+    if pdf.get_y() > pdf.h - (95 if c.get("approver") else 55):
         pdf.add_page()
-    bw = W * 0.55                                       # the director's block: every line centred
+    bw = W * 0.62                                       # the director's block: every line centred
     pdf.set_font(BODY_FONT, "", 11)
     pdf.cell(bw, 8, "បានឃើញ និងឯកភាព", align="C", **ln)
+    pdf.cell(bw, 8, c["approve_lunar"], align="C", **ln)     # lunar date, as on the applicant's side
     pdf.cell(bw, 8, c["approve_date"], align="C", **ln)
     pdf.set_font(TITLE_FONT, "", 11)
-    pdf.cell(bw, 8, "នាយកវិទ្យាល័យ", align="C", **ln)
-    if c["approved"]:
+    pdf.cell(bw, 8, c["title"], align="C", **ln)
+    ap = c.get("approver")
+    pic = seal(ap.get("stamp"), ap.get("sig")) if ap else None
+    if pic:                                              # stamp + signature, then the approver's name
+        import io as _io
+        from PIL import Image
+        wpx, hpx = Image.open(_io.BytesIO(pic)).size
+        h_mm = min(30.0, 62.0 * hpx / wpx)
+        if pdf.get_y() + h_mm + 16 > pdf.h - 12:
+            pdf.add_page()
+        pdf.image(_io.BytesIO(pic), x=20 + (bw - h_mm * wpx / hpx) / 2, y=pdf.get_y() + 1, h=h_mm)
+        pdf.ln(h_mm + 3)
+    if ap:
+        if not pic:
+            pdf.ln(16)
+        pdf.set_font(TITLE_FONT, "", 11)
+        pdf.cell(bw, 8, ap["name"], align="C", **ln)
+    if c["approved"] and not pic:
         pdf.ln(2)
         pdf.set_font(BODY_FONT, "", 11)
         pdf.set_text_color(0, 110, 40)
@@ -223,9 +283,17 @@ def to_docx(c):
     cell = blk.rows[0].cells[0]
     cell.paragraphs[0]._p.getparent().remove(cell.paragraphs[0]._p)
     para("បានឃើញ និងឯកភាព", align=AL.CENTER, after=2, parent=cell)
+    para(c["approve_lunar"], align=AL.CENTER, after=2, parent=cell)
     para(c["approve_date"], align=AL.CENTER, after=2, parent=cell)
-    para("នាយកវិទ្យាល័យ", MUOL, 11, AL.CENTER, after=2, parent=cell)
-    if c["approved"]:
+    para(c["title"], MUOL, 11, AL.CENTER, after=2, parent=cell)
+    ap = c.get("approver")
+    pic = seal(ap.get("stamp"), ap.get("sig")) if ap else None
+    if pic:
+        p = para(align=AL.CENTER, after=2, parent=cell)
+        p.add_run().add_picture(io.BytesIO(pic), height=Cm(2.8))
+    if ap:
+        para(ap["name"], MUOL, 11, AL.CENTER, after=2, parent=cell)
+    if c["approved"] and not pic:
         para("✔ អនុម័តរួចរាល់ក្នុងប្រព័ន្ធ", align=AL.CENTER, after=2, parent=cell)
     buf = io.BytesIO()
     doc.save(buf)

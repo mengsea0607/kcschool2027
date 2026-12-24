@@ -542,6 +542,97 @@ def test_leave_request_flow(app):
     assert call(app, 300, "POST", "/api/leave/cancel", body={"id": r2}).status == 200
 
 
+# ---------------------------------------------------------------- Khmer lunar date
+# (y, m, d, day, phase, month, animal year, sak, BE year) - taken from the `momentkh` reference implementation
+LUNAR_REF = [
+    [1995, 1, 1, 14, "រោច", "មិគសិរ", "ច", "ឆស័ក", 2538],
+    [1997, 11, 7, 8, "កើត", "កត្ដិក", "ឆ្លូវ", "នព្វស័ក", 2541],
+    [2000, 11, 23, 12, "រោច", "កត្ដិក", "រោង", "ទោស័ក", 2544],
+    [2005, 2, 23, 15, "កើត", "មាឃ", "វក", "ឆស័ក", 2548],
+    [2008, 4, 7, 2, "កើត", "ចេត្រ", "កុរ", "នព្វស័ក", 2551],
+    [2011, 2, 13, 10, "កើត", "មាឃ", "ខាល", "ទោស័ក", 2554],
+    [2015, 4, 18, 1, "កើត", "ពិសាខ", "មមែ", "សប្តស័ក", 2558],
+    [2018, 9, 10, 1, "កើត", "ភទ្របទ", "ច", "សំរឹទ្ធិស័ក", 2562],
+    [2021, 7, 16, 7, "កើត", "ទុតិយាសាឍ", "ឆ្លូវ", "ត្រីស័ក", 2565],
+    [2025, 6, 10, 15, "កើត", "ជេស្ឋ", "ម្សាញ់", "សប្តស័ក", 2569],
+    [2029, 2, 10, 12, "រោច", "មាឃ", "វក", "សំរឹទ្ធិស័ក", 2572],
+    [2031, 12, 19, 5, "កើត", "មិគសិរ", "កុរ", "ត្រីស័ក", 2575],
+    [2035, 8, 3, 14, "រោច", "អាសាឍ", "ថោះ", "សប្តស័ក", 2579],
+    [2039, 7, 16, 11, "រោច", "អាសាឍ", "មមែ", "ឯកស័ក", 2583],
+    [2042, 5, 19, 15, "រោច", "ពិសាខ", "ច", "ចត្វាស័ក", 2586],
+    [2045, 9, 25, 15, "កើត", "ភទ្របទ", "ឆ្លូវ", "សប្តស័ក", 2589],
+    [2025, 4, 13, 1, "រោច", "ចេត្រ", "រោង", "ឆស័ក", 2568],
+    [2025, 4, 14, 2, "រោច", "ចេត្រ", "ម្សាញ់", "ឆស័ក", 2568],
+    [2026, 4, 13, 11, "រោច", "ចេត្រ", "ម្សាញ់", "សប្តស័ក", 2569],
+    [2026, 5, 31, 15, "កើត", "ជេស្ឋ", "មមី", "អដ្ឋស័ក", 2570],
+    [2026, 6, 1, 1, "រោច", "ជេស្ឋ", "មមី", "អដ្ឋស័ក", 2570]
+]
+
+
+def test_khmer_lunar_date_and_leave_form(app):
+    import _khmercal, _leave_form
+    for y, m, d, day, phase, month, animal, sak, be in LUNAR_REF:
+        L = _khmercal.lunar(dt.date(y, m, d))
+        assert [L["day"], L["phase"], L["month"], L["animal"], L["sak"], L["be"]] == [day, phase, month, animal, sak, be], (y, m, d)
+    assert _khmercal.text(dt.date(2026, 12, 23)) == "ថ្ងៃពុធ ១៤កើត ខែមិគសិរ ឆ្នាំមមី អដ្ឋស័ក ព.ស. ២៥៧០"
+    # the leave form prints the lunar date of the request next to the signature
+    lv = {"id": 1, "date_from": "2026-12-23", "date_to": "2026-12-23", "reason": "ឈឺ", "status": "pending",
+          "created_at": "2026-12-23T09:00:00+07:00", "decided_at": None}
+    c = _leave_form.content(lv, {"name": "ឈន ណារី", "sex": "ស"})
+    assert c["sign_date"] == "ថ្ងៃពុធ ១៤កើត ខែមិគសិរ ឆ្នាំមមី អដ្ឋស័ក ព.ស. ២៥៧០" and "ថ្ងៃទី២៣ ខែធ្នូ" in c["town_date"]
+    assert c["approve_lunar"].startswith("ថ្ងៃ.") and "ព.ស២៥" in c["approve_lunar"]          # director: blank until approved
+    done = _leave_form.content({**lv, "status": "approved", "decided_at": "2026-12-24T08:00:00+07:00"}, {"name": "ឈន ណារី", "sex": "ស"})
+    assert done["approve_lunar"] == "ថ្ងៃព្រហស្បតិ៍ ១៥កើត ខែមិគសិរ ឆ្នាំមមី អដ្ឋស័ក ព.ស. ២៥៧០" and "ថ្ងៃទី២៤ ខែធ្នូ" in done["approve_date"]
+    assert _leave_form.to_pdf(c)[:4] == b"%PDF" and _leave_form.to_docx(c)[:2] == b"PK"
+    assert _leave_form.to_pdf(done)[:4] == b"%PDF" and _leave_form.to_docx(done)[:2] == b"PK"
+
+
+# ---------------------------------------------------------------- stamp + director's signature on approved forms
+def test_leave_stamp_and_director_signature(app):
+    import base64, zipfile
+    from PIL import Image, ImageDraw
+    from pypdf import PdfReader
+    def pic(kind):
+        img = Image.new("RGB", (800, 800 if kind == "stamp" else 300), "white")
+        dr = ImageDraw.Draw(img)
+        if kind == "stamp":
+            dr.ellipse([40, 40, 760, 760], outline=(200, 30, 40), width=22)
+            dr.ellipse([200, 200, 600, 600], outline=(200, 30, 40), width=14)
+        else:
+            dr.line([(20, 250), (250, 40), (450, 260), (780, 80)], fill=(20, 20, 120), width=12)
+        b = io.BytesIO(); img.save(b, "JPEG")
+        return "data:image/jpeg;base64," + base64.b64encode(b.getvalue()).decode()
+    stamp = lambda uid, **b: call(app, uid, "POST", "/api/admin/stamp", body=b)
+    assert stamp(300, image=pic("stamp")).status == 403 and call(app, 300, "GET", "/api/admin/stamp").status == 403
+    assert stamp(200, image="data:image/png;base64,AAAA").status == 400
+    assert call(app, 200, "GET", "/api/admin/stamp").body["has"] is False
+    assert stamp(200, image=pic("stamp")).body["has"] is True
+    got = call(app, 200, "GET", "/api/admin/stamp").body
+    png = Image.open(io.BytesIO(base64.b64decode(got["image"].split(",")[1])))
+    assert png.mode == "RGBA" and png.getpixel((2, 2))[3] == 0 and max(png.size) <= 600     # transparent paper, red kept
+    assert call(app, 200, "POST", "/api/leave/signature", body={"image": pic("sig")}).body["has"] is True   # director's own signature
+    d = api.today()
+    lid = call(app, 300, "POST", "/api/leave", body={"from": d.isoformat(), "to": d.isoformat(), "reason": "ឈឺ"}).body["id"]
+    q = {"kind": "leave", "id": lid}
+    pdf_images = lambda: len(PdfReader(io.BytesIO(call(app, 300, "GET", "/api/report/file", {**q, "fmt": "pdf"}).body)).pages[0].images)
+    assert pdf_images() == 0                                            # nothing printed before the decision
+    assert call(app, 200, "POST", "/api/leave/decide", body={"id": lid, "approve": True}).status == 200
+    assert pdf_images() == 1                                            # one picture: the stamp with the signature across it
+    docx = call(app, 300, "GET", "/api/report/file", {**q, "fmt": "docx"}).body
+    z = zipfile.ZipFile(io.BytesIO(docx))
+    assert any(n.startswith("word/media/") for n in z.namelist())
+    assert "ហ៊ីម គង់" in z.read("word/document.xml").decode()           # the approver's name under the stamp
+    import _leave_form
+    seal = _leave_form.seal(base64.b64decode(app.db.meta_get("stamp")), base64.b64decode(app.db.meta_get(f"sig:{app.teachers['ហ៊ីម គង់']['id']}")))
+    im = Image.open(io.BytesIO(seal))
+    assert im.width > im.height                                          # the signature runs out to the right of the stamp
+    assert stamp(200, image="").body["has"] is False and pdf_images() == 1     # without a stamp the signature alone is printed
+    # a deputy signs as deputy
+    assert _leave_form.content({"id": 1, "date_from": "2026-12-23", "date_to": "2026-12-23", "reason": "x", "status": "approved",
+                                "created_at": "2026-12-23", "decided_at": "2026-12-24T08:00:00+07:00"}, {"name": "a"}, None,
+                               {"name": "ហេង ស៊ីថាត", "role": "នាយករង"})["title"] == "នាយករងវិទ្យាល័យ"
+
+
 # ---------------------------------------------------------------- signature on the leave form
 def test_leave_signature(app):
     import base64, zipfile
