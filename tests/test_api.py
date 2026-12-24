@@ -587,6 +587,52 @@ def test_khmer_lunar_date_and_leave_form(app):
     assert _leave_form.to_pdf(done)[:4] == b"%PDF" and _leave_form.to_docx(done)[:2] == b"PK"
 
 
+# ---------------------------------------------------------------- stamp + director's signature on approved forms
+def test_leave_stamp_and_director_signature(app):
+    import base64, zipfile
+    from PIL import Image, ImageDraw
+    from pypdf import PdfReader
+    def pic(kind):
+        img = Image.new("RGB", (800, 800 if kind == "stamp" else 300), "white")
+        dr = ImageDraw.Draw(img)
+        if kind == "stamp":
+            dr.ellipse([40, 40, 760, 760], outline=(200, 30, 40), width=22)
+            dr.ellipse([200, 200, 600, 600], outline=(200, 30, 40), width=14)
+        else:
+            dr.line([(20, 250), (250, 40), (450, 260), (780, 80)], fill=(20, 20, 120), width=12)
+        b = io.BytesIO(); img.save(b, "JPEG")
+        return "data:image/jpeg;base64," + base64.b64encode(b.getvalue()).decode()
+    stamp = lambda uid, **b: call(app, uid, "POST", "/api/admin/stamp", body=b)
+    assert stamp(300, image=pic("stamp")).status == 403 and call(app, 300, "GET", "/api/admin/stamp").status == 403
+    assert stamp(200, image="data:image/png;base64,AAAA").status == 400
+    assert call(app, 200, "GET", "/api/admin/stamp").body["has"] is False
+    assert stamp(200, image=pic("stamp")).body["has"] is True
+    got = call(app, 200, "GET", "/api/admin/stamp").body
+    png = Image.open(io.BytesIO(base64.b64decode(got["image"].split(",")[1])))
+    assert png.mode == "RGBA" and png.getpixel((2, 2))[3] == 0 and max(png.size) <= 600     # transparent paper, red kept
+    assert call(app, 200, "POST", "/api/leave/signature", body={"image": pic("sig")}).body["has"] is True   # director's own signature
+    d = api.today()
+    lid = call(app, 300, "POST", "/api/leave", body={"from": d.isoformat(), "to": d.isoformat(), "reason": "ឈឺ"}).body["id"]
+    q = {"kind": "leave", "id": lid}
+    pdf_images = lambda: len(PdfReader(io.BytesIO(call(app, 300, "GET", "/api/report/file", {**q, "fmt": "pdf"}).body)).pages[0].images)
+    assert pdf_images() == 0                                            # nothing printed before the decision
+    assert call(app, 200, "POST", "/api/leave/decide", body={"id": lid, "approve": True}).status == 200
+    assert pdf_images() == 1                                            # one picture: the stamp with the signature across it
+    docx = call(app, 300, "GET", "/api/report/file", {**q, "fmt": "docx"}).body
+    z = zipfile.ZipFile(io.BytesIO(docx))
+    assert any(n.startswith("word/media/") for n in z.namelist())
+    assert "ហ៊ីម គង់" in z.read("word/document.xml").decode()           # the approver's name under the stamp
+    import _leave_form
+    seal = _leave_form.seal(base64.b64decode(app.db.meta_get("stamp")), base64.b64decode(app.db.meta_get(f"sig:{app.teachers['ហ៊ីម គង់']['id']}")))
+    im = Image.open(io.BytesIO(seal))
+    assert im.width > im.height                                          # the signature runs out to the right of the stamp
+    assert stamp(200, image="").body["has"] is False and pdf_images() == 1     # without a stamp the signature alone is printed
+    # a deputy signs as deputy
+    assert _leave_form.content({"id": 1, "date_from": "2026-12-23", "date_to": "2026-12-23", "reason": "x", "status": "approved",
+                                "created_at": "2026-12-23", "decided_at": "2026-12-24T08:00:00+07:00"}, {"name": "a"}, None,
+                               {"name": "ហេង ស៊ីថាត", "role": "នាយករង"})["title"] == "នាយករងវិទ្យាល័យ"
+
+
 # ---------------------------------------------------------------- signature on the leave form
 def test_leave_signature(app):
     import base64, zipfile

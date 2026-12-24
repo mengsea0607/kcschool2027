@@ -1860,6 +1860,23 @@
         render();
       }
 
+      function stampCard() {
+        if (S.stamp === undefined) {
+          S.stamp = "loading";
+          api("GET", "/api/admin/stamp")
+            .then((r) => { S.stamp = r.image; if (S.more === "admin") render(); })
+            .catch(() => { S.stamp = null; });
+        }
+        const has = S.stamp && S.stamp !== "loading";
+        return `<div class="card"><b>🔴 ត្រាសាលា</b>
+    <div class="row" style="margin-top:8px;align-items:center">
+      <div style="flex:none;width:110px;height:110px;border:1.5px dashed var(--line);border-radius:18px;display:grid;place-items:center;background:#fff;overflow:hidden">
+        ${S.stamp === "loading" ? '<span class="muted small">…</span>' : has ? `<img src="${S.stamp}" style="max-width:100%;max-height:100%">` : '<span class="muted small">មិនទាន់មាន</span>'}</div>
+      <div class="grow"><button class="chip" data-act="stamppick">📤 ផ្ទុករូបត្រា</button>
+        ${has ? '<button class="chip" data-act="stampdel" style="margin-top:6px">🗑 លុប</button>' : ""}</div></div>
+    <input type="file" id="stampfile" accept="image/*" class="hide">
+    <p class="muted small" style="margin:6px 0 0">ថតរូបត្រាលើក្រដាសស (ត្រាក្រហម) — ផ្ទៃសនឹងត្រូវដកចេញ។ ត្រាត្រូវបោះពុម្ពលើពាក្យសុំច្បាប់ដែលបានអនុម័ត ជាមួយហត្ថលេខា និងឈ្មោះអ្នកអនុម័ត (នាយកអាចផ្ទុកហត្ថលេខាក្នុង ផ្សេងៗ → សុំច្បាប់)។</p></div>`;
+      }
       function viewAdmin() {
         const a = S.admin;
         let h = `<div class="row" style="margin-top:8px">${back}<h2 style="margin:0">⚙️ អ្នកគ្រប់គ្រង</h2></div>`;
@@ -1874,6 +1891,7 @@
       <button class="btn block" data-act="qrclose">រួចរាល់</button></div>`
           );
         }
+        h += stampCard();
         const waiting = a.teachers.filter((t) => !t.linked).length;
         h += `<div class="card"><b>🔑 ភ្ជាប់គណនីគ្រូ</b><div class="muted small" style="margin:4px 0 8px">នៅសល់ ${kh(waiting)} នាក់មិនទាន់ភ្ជាប់ · ចុច QR ដើម្បីបង្ហាញឲ្យគ្រូស្កេន</div>
     <button class="btn block" data-act="dl" data-q='${esc(JSON.stringify({ kind: "qr" }))}'>📄 PDF កាត QR គ្រូទាំងអស់ (សម្រាប់បោះពុម្ព)</button></div>`;
@@ -2914,6 +2932,15 @@
             } finally {
               el.disabled = false;
             }
+          } else if (act === "stamppick") {
+            $("#stampfile").click();
+          } else if (act === "stampdel") {
+            if (await askConfirm("លុបត្រា?")) {
+              await api("POST", "/api/admin/stamp", { body: { image: "" } });
+              S.stamp = null;
+              render();
+              toast("🗑 បានលុប");
+            }
           } else if (act === "sigpick") {
             $("#sigfile").click();
           } else if (act === "sigdel") {
@@ -3264,6 +3291,24 @@
             S.leave.sig = (await api("GET", "/api/leave/signature")).image;
             render();
             toast("✅ បានរក្សាទុកហត្ថលេខា");
+          } catch (e) {
+            toast(e.message || "រូបភាពមិនត្រឹមត្រូវ");
+          }
+          t.value = "";
+          return;
+        }
+        if (t.id === "stampfile" && t.files[0]) {
+          try {
+            const url = URL.createObjectURL(t.files[0]), img = new Image();
+            await new Promise((ok, no) => { img.onload = ok; img.onerror = no; img.src = url; });
+            const k = Math.min(1, 900 / Math.max(img.width, img.height)), c = document.createElement("canvas");
+            c.width = Math.round(img.width * k);
+            c.height = Math.round(img.height * k);
+            c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
+            await api("POST", "/api/admin/stamp", { body: { image: c.toDataURL("image/jpeg", 0.9) } });
+            S.stamp = (await api("GET", "/api/admin/stamp")).image;
+            render();
+            toast("✅ បានរក្សាទុកត្រា");
           } catch (e) {
             toast(e.message || "រូបភាពមិនត្រឹមត្រូវ");
           }
