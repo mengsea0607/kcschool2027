@@ -790,20 +790,22 @@ def _stamp(db):
     return base64.b64decode(b64) if b64 else None
 
 
-def _is_director(ctx):
-    return bool(ctx.teacher and ctx.teacher["role"] == "នាយក")
+def _may_stamp(ctx):
+    """The director, the secretaries and ADMIN_IDS accounts manage the school stamp."""
+    return (ctx.super_admin and not ctx.admin_off) or bool(
+        ctx.teacher and ctx.teacher["role"] in ("នាយក", "លេខា"))
 
 
 def h_stamp_get(ctx, q, b):
-    if not _is_director(ctx):
-        return err(403, "សម្រាប់នាយក")
+    if not _may_stamp(ctx):
+        return err(403, "សម្រាប់នាយក លេខា និង admin")
     return Resp(200, _picture_json(_stamp(ctx.db)))
 
 
 def h_stamp_set(ctx, q, b):
-    """The school's stamp (ត្រា) printed on approved leave forms. Only the director; '' removes it."""
-    if not _is_director(ctx):
-        return err(403, "មានតែនាយកទេ ដែលអាចផ្ទុក ឬលុបត្រា")
+    """The school's stamp (ត្រា) printed on approved leave forms. See _may_stamp; '' removes it."""
+    if not _may_stamp(ctx):
+        return err(403, "មានតែនាយក លេខា និង admin ទេ ដែលអាចផ្ទុក ឬលុបត្រា")
     return _save_picture(ctx.db, "stamp", str(b.get("image") or ""), (600, 600))
 
 

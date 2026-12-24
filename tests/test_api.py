@@ -603,10 +603,15 @@ def test_leave_stamp_and_director_signature(app):
         b = io.BytesIO(); img.save(b, "JPEG")
         return "data:image/jpeg;base64," + base64.b64encode(b.getvalue()).decode()
     stamp = lambda uid, **b: call(app, uid, "POST", "/api/admin/stamp", body=b)
-    # the stamp belongs to the director: not a teacher, not ADMIN_IDS, not the secretary
+    # the director, a secretary and ADMIN_IDS manage the stamp; teachers and deputies don't
     sec = next(t for t in app.db.all_teachers() if t["role"] == "លេខា")
     app.db.link_teacher(sec["link_code"], 400)
-    for uid in (300, 111, 400):
+    dep = next(t for t in app.db.all_teachers() if t["role"] == "នាយករង")
+    app.db.link_teacher(dep["link_code"], 500)
+    for uid in (111, 400):
+        assert stamp(uid, image=pic("stamp")).body["has"] is True and call(app, uid, "GET", "/api/admin/stamp").body["has"] is True
+        assert stamp(uid, image="").body["has"] is False
+    for uid in (300, 500):
         assert stamp(uid, image=pic("stamp")).status == 403 and call(app, uid, "GET", "/api/admin/stamp").status == 403
     assert stamp(200, image="data:image/png;base64,AAAA").status == 400
     assert call(app, 200, "GET", "/api/admin/stamp").body["has"] is False
