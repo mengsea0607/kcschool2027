@@ -92,6 +92,8 @@ def content(lv, teacher, sig=None, approver=None):
     me = {"ប": "ខ្ញុំបាទ", "ស": "នាងខ្ញុំ"}.get(sex or "", "ខ្ញុំបាទ/នាងខ្ញុំ")
     created = _iso(lv.get("created_at")) or a
     decided = _iso(lv.get("decided_at")) if lv.get("status") == "approved" else None
+    # the director's date: the approval day; while waiting, the day of the request; blank on a rejected one
+    shown = decided or (created if lv.get("status") == "pending" else None)
     return {
         "name": (teacher or {}).get("name") or lv.get("teacher") or "",
         "intro": f"{me} ឈ្មោះ",
@@ -104,10 +106,10 @@ def content(lv, teacher, sig=None, approver=None):
         "p2": _w("សូម|ទទួល|នូវ|ការ|គោរព|ដ៏|ខ្ពង់ខ្ពស់|អំពី|") + me + "។",
         "sign_date": _lunar_line(created),
         "town_date": f"{TOWN}, {_kdate(created)}",
-        "approve_date": f"{TOWN}, " + (_kdate(decided) if decided else f"ថ្ងៃទី{DOTS(9)} ខែ{DOTS(12)} ឆ្នាំ២០{DOTS(6)}"),
+        "approve_date": f"{TOWN}, " + (_kdate(shown) if shown else f"ថ្ងៃទី{DOTS(9)} ខែ{DOTS(12)} ឆ្នាំ២០{DOTS(6)}"),
         "approver": approver,        # {"role", "sig", "stamp"} once approved, else None
         "title": TITLES.get((approver or {}).get("role"), "នាយកវិទ្យាល័យ"),
-        "approve_lunar": _lunar_line(decided) if decided else _blank_lunar(),   # blank until approved
+        "approve_lunar": _lunar_line(shown) if shown else _blank_lunar(),
         "approved": bool(decided),
         "file": f"leave_{lv['id']}",
         "sig": sig,                                  # PNG bytes of the teacher's signature, or None
